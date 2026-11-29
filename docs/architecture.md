@@ -231,8 +231,9 @@ client headers are not forwarded upstream. Successful bodies are published throu
 to the client without a second fetch.
 
 Python Simple API and npm metadata contain client-facing download locations. Flywheel
-stores route-neutral upstream content and rewrites download links to route back through
-Flywheel on response.
+rewrites those download links once on upstream fetch and caches the rewritten document
+(keyed with a fingerprint of the protocol's allowed-origin policy), so subsequent cache
+hits stream straight from disk without re-parsing HTML or JSON.
 
 Python HTML and JSON representations are negotiated and cached independently. HTML is
 parsed before anchor and provenance attributes are changed; JSON rewriting changes only
@@ -315,15 +316,15 @@ serve this degradation contract; ring membership must be monitored separately.
 | Area | Primary source |
 | --- | --- |
 | Process wiring and startup | `src/lib.rs`, `src/main.rs` |
-| HTTP API | `src/transport/http/` |
+| HTTP API and route classification | `src/transport/http/`, `src/transport/routes.rs` |
 | Cache workflow and maintenance | `src/cache/service.rs` |
 | Capacity accounting | `src/cache/space.rs` |
 | Recency tracking | `src/cache/recent_use.rs` |
 | Transition stripes | `src/cache/stripes.rs` |
-| Artifact filesystem | `src/storage/local/artifact_files.rs` |
+| Artifact filesystem and reservations | `src/storage/local/artifact_files.rs`, `src/storage/local/reservation.rs` |
 | RocksDB schema and transitions | `src/storage/metadata/rocksdb.rs` |
 | Record encoding | `src/storage/records.rs` |
 | Package proxy | `src/proxy/`, `src/transport/http/packages.rs` |
 | Scaled routing agent | `src/agent/` |
-| Go cache helper | `src/cacheprog/` |
-| Session manifest vocabulary | `src/manifest.rs` |
+| Go cache helper and session manifest | `src/cacheprog/` |
+| Telemetry and prefetch observation | `src/telemetry.rs` |

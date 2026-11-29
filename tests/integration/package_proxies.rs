@@ -1134,3 +1134,107 @@ async fn redirect_chains_beyond_the_hop_limit_fail() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn evicted_package_body_refetches_from_upstream_instead_of_returning_404() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/go/example.com/mod/@v/v1.0.0.zip",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                "zip-payload"
+            }
+        }),
+    );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    let first = call(app.clone(), "/proxy/go/example.com/mod/@v/v1.0.0.zip").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(first.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Simulate the body disappearing from disk while its proxy reference is still fresh.
+    std::fs::remove_dir_all(directory.path().join("artifacts/sha256")).unwrap();
+
+    let second = call(app, "/proxy/go/example.com/mod/@v/v1.0.0.zip").await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(second.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn adding_allowed_origin_invalidates_cached_rewritten_metadata() {
+    let cdn = Router::new().route("/demo-1.0.0.whl", get(|| async { "cdn-wheel" }));
+    let (cdn_base, cdn_server) = serve(cdn).await;
+    let index = Router::new().route(
+        "/python/demo/",
+        get({
+            let cdn_base = cdn_base.clone();
+            move || {
+                let cdn_base = cdn_base.clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        format!("<a href=\"{cdn_base}/demo-1.0.0.whl\">demo</a>"),
+                    )
+                }
+            }
+        }),
+    );
+    let (index_base, index_server) = serve(index).await;
+
+    let directory = TempDir::new().unwrap();
+    {
+        let mut config = Config::new(directory.path());
+        config.python_upstream = format!("{index_base}/python/");
+        let app = Flywheel::open(config).await.unwrap().router();
+        let before = call(app, "/proxy/python/simple/demo/").await;
+        assert_eq!(before.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(before.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        // Before allowlisting the CDN, the link stays pointing directly at the CDN.
+        assert!(html.contains(&format!("href=\"{cdn_base}/demo-1.0.0.whl\"")));
+    }
+
+    {
+        let mut config = Config::new(directory.path());
+        config.python_upstream = format!("{index_base}/python/");
+        config.proxy_allowed_origins = vec![cdn_base.clone()];
+        let app = Flywheel::open(config).await.unwrap().router();
+        let after = call(app, "/proxy/python/simple/demo/").await;
+        assert_eq!(after.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(after.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        // After allowlisting the CDN, the new origin policy misses the old key and rewrites it.
+        assert!(html.contains("href=\"/proxy/python/files/"));
+    }
+
+    index_server.abort();
+    cdn_server.abort();
+}

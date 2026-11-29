@@ -1,5 +1,17 @@
-use super::*;
-use crate::proxy::{Protocol, ProxyError, ProxyOutcome, Transform};
+use super::{AppState, acquire_foreground, artifacts::serve_located_artifact, busy_response};
+use crate::proxy::{
+    Protocol, ProxyError, ProxyOutcome, Transform,
+    rewrite::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
+};
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub(super) struct ProxyPath {
@@ -70,7 +82,7 @@ pub(super) async fn npm(
     Path(path): Path<ProxyPath>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(encoded) = path.path.strip_prefix("-/tarball/") {
+    if let Some(encoded) = path.path.strip_prefix(NPM_TARBALL_SUBPATH) {
         return fetch_encoded(&state, Protocol::Npm, encoded, "").await;
     }
     let accept = headers
@@ -91,7 +103,7 @@ pub(super) async fn cargo_index(
 
 pub(super) async fn cargo_config() -> Response {
     Json(serde_json::json!({
-        "dl": "/proxy/cargo/crates",
+        "dl": CARGO_CRATES_PREFIX,
         "api": null,
         "auth-required": false,
     }))
@@ -143,20 +155,11 @@ async fn fetch_encoded(
 
 async fn outcome_response(state: &Arc<AppState>, outcome: ProxyOutcome) -> Response {
     match outcome {
-        ProxyOutcome::Artifact(artifact) => {
-            serve_artifact(Arc::clone(state), artifact, HeaderMap::new(), false).await
-        }
-        // The rewritten document is already materialized in memory, so there is no
-        // cache work left to admit and no reason to hold a foreground slot for the
-        // client's download.
-        ProxyOutcome::CachedMetadata { body, content_type } => {
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_LENGTH, body.len());
-            if let Some(content_type) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, content_type);
-            }
-            builder.body(Body::from(body)).unwrap()
+        ProxyOutcome::Artifact(located) => {
+            let Some(permit) = acquire_foreground(state) else {
+                return busy_response();
+            };
+            serve_located_artifact(located, &HeaderMap::new(), false, permit).await
         }
         ProxyOutcome::Upstream {
             status,

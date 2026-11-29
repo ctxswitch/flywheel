@@ -5,9 +5,10 @@ pub mod cacheprog;
 pub mod cli;
 pub mod clock;
 pub mod config;
-pub mod manifest;
 pub mod proxy;
 pub mod reference;
+#[cfg(test)]
+mod reference_test;
 mod storage;
 pub mod telemetry;
 pub mod transport;
@@ -25,7 +26,6 @@ use transport::http::{AppState, router};
 
 pub struct Flywheel {
     state: Arc<AppState>,
-    reclaim_candidate_limit: usize,
 }
 
 impl Flywheel {
@@ -51,14 +51,12 @@ impl Flywheel {
     ) -> anyhow::Result<Self> {
         config.validate()?;
         tokio::fs::create_dir_all(&config.data_dir).await?;
-        let metadata = Arc::new(RocksMetadata::open(config.data_dir.join("metadata")).await?);
-        let files = Arc::new(
-            ArtifactFiles::open(
-                config.data_dir.join("artifacts"),
-                config.reservation_extent_bytes,
-            )
-            .await?,
-        );
+        let metadata = RocksMetadata::open(config.data_dir.join("metadata")).await?;
+        let files = ArtifactFiles::open(
+            config.data_dir.join("artifacts"),
+            config.reservation_extent_bytes,
+        )
+        .await?;
         let metrics = Arc::new(Metrics::new(config.foreground_concurrency)?);
         let space = Arc::new(SpaceLedger::new(
             free_space,
@@ -77,6 +75,7 @@ impl Flywheel {
             clock: Arc::clone(&clock),
             metrics: Arc::clone(&metrics),
             bloom_bits: config.bloom_bits,
+            reclaim_candidate_limit: config.reclaim_candidate_limit,
             reclaim_byte_limit: config.reclaim_byte_limit,
             orphan_scan_limit: config.orphan_scan_limit,
         }));
@@ -94,7 +93,6 @@ impl Flywheel {
                 metrics,
                 foreground,
             }),
-            reclaim_candidate_limit: config.reclaim_candidate_limit,
         })
     }
 
@@ -103,11 +101,7 @@ impl Flywheel {
     }
 
     pub async fn run_maintenance_once(&self) -> Result<usize, cache::CacheError> {
-        let reclaimed = self
-            .state
-            .cache
-            .run_maintenance_once(self.reclaim_candidate_limit)
-            .await?;
+        let reclaimed = self.state.cache.run_maintenance_once().await?;
         self.state.cache.rotate_recency();
         Ok(reclaimed)
     }

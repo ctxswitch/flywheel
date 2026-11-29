@@ -1,5 +1,5 @@
 //! The frozen v1 routing contract: versioned routing-key encoding and the Ketama-style
-//! consistent-hash continuum (see `docs/plans/sidecar-hash-ring-scaling.md` §5.3).
+//! consistent-hash continuum.
 //!
 //! Every agent instance must derive identical placement from identical membership, so
 //! the encoding, hash, virtual-node count, and sort order here are load-bearing wire

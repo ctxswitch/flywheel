@@ -60,10 +60,6 @@ name = "integration_cli"
 path = "tests/integration/cli.rs"
 
 [[test]]
-name = "integration_domain"
-path = "tests/integration/domain.rs"
-
-[[test]]
 name = "integration_local_artifacts"
 path = "tests/integration/local_artifacts.rs"
 

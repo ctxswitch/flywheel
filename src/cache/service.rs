@@ -16,13 +16,14 @@ use futures_util::Stream;
 use std::sync::Arc;
 
 pub struct CacheService {
-    metadata: Arc<RocksMetadata>,
-    files: Arc<ArtifactFiles>,
+    metadata: RocksMetadata,
+    files: ArtifactFiles,
     max_upload_bytes: u64,
     expiry_seconds: u64,
     space: Arc<SpaceLedger>,
     recent_use: RecentUse,
     stripes: Stripes,
+    reclaim_candidate_limit: usize,
     reclaim_byte_limit: u64,
     orphan_scan_limit: usize,
     clock: Arc<dyn Clock>,
@@ -30,19 +31,21 @@ pub struct CacheService {
 }
 
 pub(crate) struct CacheDependencies {
-    pub metadata: Arc<RocksMetadata>,
-    pub files: Arc<ArtifactFiles>,
+    pub metadata: RocksMetadata,
+    pub files: ArtifactFiles,
     pub max_upload_bytes: u64,
     pub expiry_seconds: u64,
     pub space: Arc<SpaceLedger>,
     pub clock: Arc<dyn Clock>,
     pub metrics: Arc<Metrics>,
     pub bloom_bits: usize,
+    pub reclaim_candidate_limit: usize,
     pub reclaim_byte_limit: u64,
     pub orphan_scan_limit: usize,
 }
 
 pub struct LocatedArtifact {
+    pub artifact: ArtifactId,
     pub(crate) file: tokio::fs::File,
     pub metadata: ArtifactMetadata,
 }
@@ -97,6 +100,7 @@ impl CacheService {
             space: dependencies.space,
             recent_use: RecentUse::new(dependencies.bloom_bits),
             stripes: Stripes::new(),
+            reclaim_candidate_limit: dependencies.reclaim_candidate_limit,
             reclaim_byte_limit: dependencies.reclaim_byte_limit,
             orphan_scan_limit: dependencies.orphan_scan_limit,
             clock: dependencies.clock,
@@ -111,7 +115,7 @@ impl CacheService {
     {
         match self.publish_or_reject(request).await? {
             Admission::Published(publication) => Ok(publication),
-            Admission::Rejected(_) => Err(CacheError::Local(LocalError::OutOfSpace)),
+            Admission::Rejected(_) => Err(CacheError::OutOfSpace),
         }
     }
 
@@ -277,14 +281,17 @@ impl CacheService {
     /// the pass: in Normal only past-deadline artifacts are candidates and a recently
     /// used one is requeued instead of evicted; in Reclaiming the recency filter is
     /// ignored and queue heads are evicted toward the high watermark.
-    pub async fn run_maintenance_once(&self, limit: usize) -> Result<usize, CacheError> {
+    pub async fn run_maintenance_once(&self) -> Result<usize, CacheError> {
         self.space.refresh();
         self.metrics.record_space(self.space.snapshot());
         let mode = self.space.mode();
         let now = self.clock.now();
         let mut remaining_bytes = self.reclaim_byte_limit;
         let mut reclaimed = 0;
-        let candidates = self.metadata.reclaim_candidates(limit).await?;
+        let candidates = self
+            .metadata
+            .reclaim_candidates(self.reclaim_candidate_limit)
+            .await?;
         for candidate in candidates {
             if remaining_bytes == 0 {
                 break;
@@ -366,7 +373,11 @@ impl CacheService {
             }
             Err(error) => return Err(LocalError::Io(error).into()),
         };
-        Ok(Some(LocatedArtifact { file, metadata }))
+        Ok(Some(LocatedArtifact {
+            artifact,
+            file,
+            metadata,
+        }))
     }
 
     async fn commit_staged(
@@ -427,10 +438,27 @@ impl CacheService {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
+    #[error("artifact exceeds the configured upload limit")]
+    TooLarge,
+    #[error("insufficient reserved disk capacity for this artifact")]
+    OutOfSpace,
+    #[error("artifact body does not match its sha256 digest")]
+    DigestMismatch,
     #[error(transparent)]
-    Local(#[from] LocalError),
+    Local(LocalError),
     #[error(transparent)]
     Metadata(#[from] MetadataError),
     #[error("free-space observation is unavailable")]
     SpaceUnavailable,
+}
+
+impl From<LocalError> for CacheError {
+    fn from(error: LocalError) -> Self {
+        match error {
+            LocalError::TooLarge => Self::TooLarge,
+            LocalError::OutOfSpace => Self::OutOfSpace,
+            LocalError::DigestMismatch => Self::DigestMismatch,
+            other => Self::Local(other),
+        }
+    }
 }

@@ -1,5 +1,27 @@
 use std::path::{Path, PathBuf};
 
+/// Single source of truth for replica configuration defaults, shared by both
+/// `Config::new` (embedders and tests) and `ServeArgs` (`cli.rs`).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const DEFAULT_EXPIRY_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub const DEFAULT_FOREGROUND_CONCURRENCY: usize = 256;
+pub const DEFAULT_RESERVATION_EXTENT_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_LOW_WATERMARK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_HIGH_WATERMARK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const DEFAULT_EMERGENCY_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_BLOOM_BITS: usize = 1 << 20;
+pub const DEFAULT_RECLAIM_CANDIDATE_LIMIT: usize = 256;
+pub const DEFAULT_RECLAIM_BYTE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+pub const DEFAULT_ORPHAN_SCAN_LIMIT: usize = 4096;
+pub const DEFAULT_GO_UPSTREAM: &str = "https://proxy.golang.org/";
+pub const DEFAULT_PYTHON_UPSTREAM: &str = "https://pypi.org/simple/";
+pub const DEFAULT_NPM_UPSTREAM: &str = "https://registry.npmjs.org/";
+pub const DEFAULT_CARGO_INDEX_UPSTREAM: &str = "https://index.crates.io/";
+pub const DEFAULT_CARGO_CRATE_UPSTREAM: &str = "https://static.crates.io/crates/";
+pub const DEFAULT_PROXY_REVALIDATION_SECONDS: u64 = 300;
+pub const DEFAULT_PROXY_CONCURRENCY: usize = 64;
+pub const DEFAULT_UPSTREAM_TIMEOUT_SECONDS: u64 = 30;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -29,33 +51,29 @@ pub struct Config {
 }
 
 impl Config {
-    /// Defaults for embedders and tests. The serve command does not go through here:
-    /// clap owns the operator-facing defaults in `cli.rs` (`#[arg(default_value_t)]`)
-    /// and `ServeArgs::config` builds the whole struct, so the two default sets are
-    /// deliberately separate and must be changed together.
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
-            max_upload_bytes: 10 * 1024 * 1024 * 1024,
-            expiry_seconds: 7 * 24 * 60 * 60,
-            go_upstream: "https://proxy.golang.org/".to_owned(),
-            python_upstream: "https://pypi.org/simple/".to_owned(),
-            npm_upstream: "https://registry.npmjs.org/".to_owned(),
-            cargo_index_upstream: "https://index.crates.io/".to_owned(),
-            cargo_crate_upstream: "https://static.crates.io/crates/".to_owned(),
-            proxy_revalidation_seconds: 300,
-            proxy_concurrency: 64,
-            upstream_timeout_seconds: 30,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            expiry_seconds: DEFAULT_EXPIRY_SECONDS,
+            go_upstream: DEFAULT_GO_UPSTREAM.to_owned(),
+            python_upstream: DEFAULT_PYTHON_UPSTREAM.to_owned(),
+            npm_upstream: DEFAULT_NPM_UPSTREAM.to_owned(),
+            cargo_index_upstream: DEFAULT_CARGO_INDEX_UPSTREAM.to_owned(),
+            cargo_crate_upstream: DEFAULT_CARGO_CRATE_UPSTREAM.to_owned(),
+            proxy_revalidation_seconds: DEFAULT_PROXY_REVALIDATION_SECONDS,
+            proxy_concurrency: DEFAULT_PROXY_CONCURRENCY,
+            upstream_timeout_seconds: DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
             proxy_allowed_origins: Vec::new(),
-            foreground_concurrency: 256,
-            reservation_extent_bytes: 64 * 1024 * 1024,
-            low_watermark_bytes: 2 * 1024 * 1024 * 1024,
-            high_watermark_bytes: 8 * 1024 * 1024 * 1024,
-            emergency_headroom_bytes: 1024 * 1024 * 1024,
-            bloom_bits: 1 << 20,
-            reclaim_candidate_limit: 256,
-            reclaim_byte_limit: 8 * 1024 * 1024 * 1024,
-            orphan_scan_limit: 4096,
+            foreground_concurrency: DEFAULT_FOREGROUND_CONCURRENCY,
+            reservation_extent_bytes: DEFAULT_RESERVATION_EXTENT_BYTES,
+            low_watermark_bytes: DEFAULT_LOW_WATERMARK_BYTES,
+            high_watermark_bytes: DEFAULT_HIGH_WATERMARK_BYTES,
+            emergency_headroom_bytes: DEFAULT_EMERGENCY_HEADROOM_BYTES,
+            bloom_bits: DEFAULT_BLOOM_BITS,
+            reclaim_candidate_limit: DEFAULT_RECLAIM_CANDIDATE_LIMIT,
+            reclaim_byte_limit: DEFAULT_RECLAIM_BYTE_LIMIT,
+            orphan_scan_limit: DEFAULT_ORPHAN_SCAN_LIMIT,
         }
     }
 

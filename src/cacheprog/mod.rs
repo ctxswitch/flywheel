@@ -1,5 +1,10 @@
 #[cfg(test)]
 mod cacheprog_test;
+#[cfg(test)]
+mod session_test;
+
+pub mod manifest;
+mod session;
 
 use crate::cli::CacheprogArgs;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -15,9 +20,11 @@ use std::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use ulid::Ulid;
 
-pub mod session;
-
 use session::SessionState;
+
+fn go_action_key(action: &str) -> String {
+    format!("go-{action}")
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -167,7 +174,7 @@ where
         args.session.as_deref(),
         &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     );
-    let manifest_key = crate::manifest::manifest_key(&label);
+    let manifest_key = manifest::manifest_key(&label);
     // Always fetch the manifest — one GET that powers zero-elision and local
     // answering. Concurrency 0 disables only the parallel object downloads.
     let mut prefetch_task = Some(tokio::spawn(session::run_prefetch(
@@ -373,7 +380,7 @@ async fn put(
     let action = hex::encode(&request.action_id);
     // One upload per object: the body lives directly under the per-action key, and
     // server-side content addressing preserves dedup across actions.
-    send_put(client, base, &format!("go-{action}"), body).await?;
+    send_put(client, base, &go_action_key(&action), body).await?;
     session.record_used(action, output, request.body_size);
     Ok(Response {
         id: request.id,
@@ -418,7 +425,7 @@ async fn get(
             });
         }
     }
-    let Some(response) = send_get(client, base, &format!("go-{action}")).await? else {
+    let Some(response) = send_get(client, base, &go_action_key(&action)).await? else {
         return Ok(Response {
             id: request.id,
             miss: true,

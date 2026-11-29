@@ -4,7 +4,10 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flywheel::{
-    Flywheel, cacheprog::run_with_io, cli::CacheprogArgs, config::Config, manifest::manifest_key,
+    Flywheel,
+    cacheprog::{manifest::manifest_key, run_with_io},
+    cli::CacheprogArgs,
+    config::Config,
 };
 use futures_util::stream;
 use serde_json::Value;

@@ -18,14 +18,12 @@ mod discovery_test;
 mod ring_test;
 use crate::{
     clock::Clock,
-    manifest::{
-        REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
-        REQUEST_SESSION_HEADER,
-    },
     telemetry::{
         MakeRequestUlid, PrefetchObservation, PrefetchRecorder, REQUEST_ID_HEADER, encode_registry,
-        histogram, int_counter, int_gauge, observe_prefetch_body, saturating_i64, transfer_buckets,
+        histogram, int_counter, int_gauge, metrics_response, observe_prefetch_body, request_id,
+        saturating_i64, transfer_buckets,
     },
+    transport::routes::{RouteClass, classify_route},
 };
 use axum::{
     Json, Router,
@@ -227,25 +225,6 @@ pub async fn run(arguments: crate::cli::AgentArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How a route degrades when no owner can serve it: build-cache traffic fails
-/// open, everything else surfaces an upstream error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RouteClass {
-    BuildCacheRead,
-    BuildCacheWrite,
-    Passthrough,
-}
-
-impl RouteClass {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::BuildCacheRead => "build_cache_read",
-            Self::BuildCacheWrite => "build_cache_write",
-            Self::Passthrough => "passthrough",
-        }
-    }
-}
-
 #[derive(Debug, Eq, PartialEq)]
 struct RoutedKey {
     kind: String,
@@ -254,11 +233,7 @@ struct RoutedKey {
 }
 
 fn agent_request_span(request: &Request) -> tracing::Span {
-    let request_id = request
-        .headers()
-        .get(&REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("invalid");
+    let request_id = request_id(request.headers());
     let span = tracing::info_span!(
         "http_request",
         component = "agent",
@@ -279,48 +254,22 @@ fn agent_request_span(request: &Request) -> tracing::Span {
     span
 }
 
-/// Derives the routing object from a request path, mirroring the routes in
-/// `transport/http`. The method never contributes to the key — `GET`, `HEAD`, and
-/// `PUT` for one object select the same owner — it only picks the degradation class
-/// for build-cache routes.
+/// Derives the routing object from a request path via the shared route classifier,
+/// falling back to the full path for unrecognized routes.
 fn classify(method: &Method, path: &str) -> RoutedKey {
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    let (kind, id) = match segments.as_slice() {
-        ["artifacts", _algorithm, digest] => ("artifact", (*digest).to_owned()),
-        ["build-cache", "bazel", "cas", hash] => ("artifact", (*hash).to_owned()),
-        ["build-cache", "bazel", "ac", hash] => ("bazel-action", (*hash).to_owned()),
-        ["build-cache", "http", key] => ("http-cache", (*key).to_owned()),
-        ["references", reference] => ("reference", (*reference).to_owned()),
-        ["proxy", protocol, rest @ ..] if !rest.is_empty() => {
-            return RoutedKey {
-                kind: (*protocol).to_owned(),
-                id: rest.join("/"),
-                class: RouteClass::Passthrough,
-            };
-        }
+    match classify_route(method, path) {
+        Some(identity) => RoutedKey {
+            kind: identity.kind.to_owned(),
+            id: identity.id.into_owned(),
+            class: identity.class,
+        },
         // No stable semantic ID: the documented fallback keys on the full path and
         // keeps the route's own failure semantics.
-        _ => {
-            return RoutedKey {
-                kind: "path".to_owned(),
-                id: path.to_owned(),
-                class: RouteClass::Passthrough,
-            };
-        }
-    };
-    let class = if segments.first() == Some(&"build-cache") {
-        match *method {
-            Method::GET | Method::HEAD => RouteClass::BuildCacheRead,
-            Method::PUT | Method::POST => RouteClass::BuildCacheWrite,
-            _ => RouteClass::Passthrough,
-        }
-    } else {
-        RouteClass::Passthrough
-    };
-    RoutedKey {
-        kind: kind.to_owned(),
-        id,
-        class,
+        None => RoutedKey {
+            kind: "path".to_owned(),
+            id: path.to_owned(),
+            class: RouteClass::Passthrough,
+        },
     }
 }
 
@@ -329,30 +278,9 @@ async fn forward(State(state): State<Arc<AgentState>>, request: Request) -> Resp
     // Telemetry only: the purpose header separates speculative prefetch traffic
     // from foreground traffic in the counters and is forwarded untouched. It never
     // affects routing, admission, or the response.
-    let prefetch = request
-        .headers()
-        .get(REQUEST_PURPOSE_HEADER)
-        .is_some_and(|value| value.as_bytes() == REQUEST_PURPOSE_PREFETCH.as_bytes());
-    // The session and concurrency headers are read only to describe a prefetch, so
-    // foreground traffic never parses them.
-    let observation = prefetch.then(|| {
-        let session = request
-            .headers()
-            .get(REQUEST_SESSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let configured_concurrency = request
-            .headers()
-            .get(REQUEST_PREFETCH_CONCURRENCY_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok());
-        PrefetchObservation::start(
-            Arc::clone(&state.metrics),
-            None,
-            session,
-            configured_concurrency,
-        )
-    });
+    let observation =
+        PrefetchObservation::from_headers(request.headers(), Arc::clone(&state.metrics), None);
+    let prefetch = observation.is_some();
     let started = Instant::now();
     let response = forward_request(&state, request, prefetch).await;
     state
@@ -529,17 +457,7 @@ async fn metrics(State(state): State<Arc<AgentState>>) -> Response {
         .iter()
         .filter(|member| member.ejected)
         .count();
-    match state.metrics.encode(status.members.len(), ejected) {
-        Ok(body) => Response::builder()
-            .status(StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, prometheus::TEXT_FORMAT)
-            .body(Body::from(body))
-            .expect("static Prometheus response is valid"),
-        Err(error) => {
-            tracing::error!(%error, "Prometheus metrics encoding failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
+    metrics_response(state.metrics.encode(status.members.len(), ejected))
 }
 
 struct AgentMetrics {

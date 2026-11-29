@@ -1,35 +1,10 @@
-use flywheel::{
-    artifact::{ArtifactId, Digest},
-    cacheprog::session::{UsedEntry, compose_label, merge_manifest, parse_module_path},
+use super::{
     manifest::{
         MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
     },
-    reference::Reference,
+    session::{UsedEntry, compose_label, merge_manifest, parse_module_path},
 };
 use std::collections::HashMap;
-
-#[test]
-fn artifact_identity_accepts_only_canonical_sha256() {
-    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let id = ArtifactId::parse("sha256", hex).expect("valid identity");
-
-    assert_eq!(id.to_string(), format!("sha256:{hex}"));
-    assert_eq!(id.digest().to_string(), hex);
-    assert!(ArtifactId::parse("sha512", hex).is_err());
-    assert!(ArtifactId::parse("sha256", &hex.to_uppercase()).is_err());
-    assert!(Digest::parse("abcd").is_err());
-}
-
-#[test]
-fn public_references_are_url_safe_and_bounded() {
-    assert_eq!(
-        Reference::parse("some-key_1.2~x").unwrap().as_str(),
-        "some-key_1.2~x"
-    );
-    assert!(Reference::parse("").is_err());
-    assert!(Reference::parse("has/a/slash").is_err());
-    assert!(Reference::parse("x".repeat(513)).is_err());
-}
 
 fn manifest_entry(output: &str, last_seen: u64) -> ManifestEntry {
     ManifestEntry {
