@@ -76,16 +76,10 @@ async fn serve(arguments: flywheel::cli::ServeArgs) -> anyhow::Result<()> {
         "Flywheel is ready"
     );
     axum::serve(listener, flywheel.router())
-        .with_graceful_shutdown({
-            let cancellation = cancellation.clone();
-            async move {
-                if let Err(error) = tokio::signal::ctrl_c().await {
-                    tracing::error!(%error, "shutdown signal failed");
-                }
-                tracing::info!(component = "server", "shutdown requested");
-                cancellation.cancel();
-            }
-        })
+        .with_graceful_shutdown(flywheel::transport::shutdown_signal(
+            "server",
+            cancellation.clone(),
+        ))
         .await?;
     cancellation.cancel();
     let _ = maintenance.await;

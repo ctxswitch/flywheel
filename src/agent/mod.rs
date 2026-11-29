@@ -8,6 +8,7 @@
 //! build's cache instead of the build.
 
 pub mod discovery;
+mod metrics;
 pub mod ring;
 
 #[cfg(test)]
@@ -16,14 +17,14 @@ mod agent_test;
 mod discovery_test;
 #[cfg(test)]
 mod ring_test;
+
 use crate::{
     clock::Clock,
-    telemetry::{
-        MakeRequestUlid, PrefetchObservation, PrefetchRecorder, REQUEST_ID_HEADER, encode_registry,
-        histogram, int_counter, int_gauge, metrics_response, observe_prefetch_body, request_id,
-        saturating_i64, transfer_buckets,
+    telemetry::{PrefetchObservation, metrics_response, observe_prefetch_body, request_id},
+    transport::{
+        routes::{RouteClass, classify_route},
+        shutdown_signal, with_http_tracing,
     },
-    transport::routes::{RouteClass, classify_route},
 };
 use axum::{
     Json, Router,
@@ -34,7 +35,7 @@ use axum::{
     routing::get,
 };
 use discovery::{Resolver, RingState, RingStatus};
-use prometheus::{Histogram, IntCounter, IntGauge, Registry};
+use metrics::AgentMetrics;
 use ring::RingMember;
 use serde::Serialize;
 use std::{
@@ -42,12 +43,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use tower::ServiceBuilder;
-use tower_http::{
-    LatencyUnit,
-    request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
-    trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer},
-};
 
 #[derive(Clone, Debug)]
 pub struct AgentOptions {
@@ -117,38 +112,15 @@ impl Agent {
     }
 
     pub fn router(&self) -> Router {
-        Router::new()
+        let router = Router::new()
             .route("/health/live", get(|| async { StatusCode::OK }))
             // Serving is the only readiness condition: an empty ring still answers
             // build-cache traffic with misses and write bypasses.
             .route("/health/ready", get(|| async { StatusCode::OK }))
-            .route("/metrics", get(metrics))
+            .route("/metrics", get(metrics_handler))
             .route("/status", get(status))
-            .fallback(forward)
-            .layer(
-                ServiceBuilder::new()
-                    .layer(SetRequestIdLayer::new(
-                        REQUEST_ID_HEADER.clone(),
-                        MakeRequestUlid,
-                    ))
-                    .layer(
-                        TraceLayer::new_for_http()
-                            .make_span_with(agent_request_span)
-                            .on_request(())
-                            .on_response(
-                                DefaultOnResponse::new()
-                                    .level(tracing::Level::DEBUG)
-                                    .latency_unit(LatencyUnit::Millis),
-                            )
-                            .on_failure(
-                                DefaultOnFailure::new()
-                                    .level(tracing::Level::ERROR)
-                                    .latency_unit(LatencyUnit::Millis),
-                            ),
-                    )
-                    .layer(PropagateRequestIdLayer::new(REQUEST_ID_HEADER.clone())),
-            )
-            .with_state(Arc::clone(&self.state))
+            .fallback(forward);
+        with_http_tracing(router, agent_request_span).with_state(Arc::clone(&self.state))
     }
 
     /// Runs one discovery pass; tests drive membership through this determinately.
@@ -208,16 +180,7 @@ pub async fn run(arguments: crate::cli::AgentArgs) -> anyhow::Result<()> {
         "Flywheel agent is ready"
     );
     axum::serve(listener, agent.router())
-        .with_graceful_shutdown({
-            let cancellation = cancellation.clone();
-            async move {
-                if let Err(error) = tokio::signal::ctrl_c().await {
-                    tracing::error!(%error, "shutdown signal failed");
-                }
-                tracing::info!(component = "agent", "shutdown requested");
-                cancellation.cancel();
-            }
-        })
+        .with_graceful_shutdown(shutdown_signal("agent", cancellation.clone()))
         .await?;
     cancellation.cancel();
     let _ = discovery_task.await;
@@ -305,7 +268,7 @@ async fn forward_request(state: &Arc<AgentState>, request: Request, prefetch: bo
     let ring = state.ring.ring();
     let Some(owner) = ring.owner(position) else {
         if prefetch {
-            state.metrics.prefetch_unavailable.inc();
+            state.metrics.record_prefetch_unavailable();
         }
         return degrade(state, routed.class, true);
     };
@@ -334,13 +297,7 @@ async fn forward_request(state: &Arc<AgentState>, request: Request, prefetch: bo
             state.ring.record_success(&owner.id);
             state.metrics.forwarded.inc();
             if prefetch {
-                if response.status().is_success() {
-                    state.metrics.prefetch_hits.inc();
-                } else if response.status() == reqwest::StatusCode::NOT_FOUND {
-                    state.metrics.prefetch_misses.inc();
-                } else {
-                    state.metrics.prefetch_unavailable.inc();
-                }
+                state.metrics.record_prefetch_status(response.status());
             }
             proxied_response(response)
         }
@@ -348,7 +305,7 @@ async fn forward_request(state: &Arc<AgentState>, request: Request, prefetch: bo
             tracing::warn!(%error, owner = owner.id, "forwarded request failed");
             record_send_failure(state, owner, &error);
             if prefetch {
-                state.metrics.prefetch_unavailable.inc();
+                state.metrics.record_prefetch_unavailable();
             }
             degrade(state, routed.class, false)
         }
@@ -450,7 +407,7 @@ async fn status(State(state): State<Arc<AgentState>>) -> Response {
     .into_response()
 }
 
-async fn metrics(State(state): State<Arc<AgentState>>) -> Response {
+async fn metrics_handler(State(state): State<Arc<AgentState>>) -> Response {
     let status = state.ring.status();
     let ejected = status
         .members
@@ -458,170 +415,4 @@ async fn metrics(State(state): State<Arc<AgentState>>) -> Response {
         .filter(|member| member.ejected)
         .count();
     metrics_response(state.metrics.encode(status.members.len(), ejected))
-}
-
-struct AgentMetrics {
-    registry: Registry,
-    requests: IntCounter,
-    forwarded: IntCounter,
-    forward_duration: Histogram,
-    forward_failures: IntCounter,
-    synthesized_misses: IntCounter,
-    synthesized_bypasses: IntCounter,
-    unavailable: IntCounter,
-    ejections: IntCounter,
-    prefetch_requests: IntCounter,
-    prefetch_hits: IntCounter,
-    prefetch_misses: IntCounter,
-    prefetch_unavailable: IntCounter,
-    prefetch_response_bytes: IntCounter,
-    prefetch_in_flight: IntGauge,
-    prefetch_completed: IntCounter,
-    prefetch_cancelled: IntCounter,
-    prefetch_transfer_duration: Histogram,
-    ring_members: IntGauge,
-    ring_ejected: IntGauge,
-}
-
-impl AgentMetrics {
-    fn new() -> prometheus::Result<Self> {
-        let registry = Registry::new();
-        Ok(Self {
-            requests: int_counter(
-                &registry,
-                "flywheel_agent_requests_total",
-                "Requests received by the routing agent.",
-            )?,
-            forwarded: int_counter(
-                &registry,
-                "flywheel_agent_forwarded_total",
-                "Requests forwarded to a shard.",
-            )?,
-            forward_duration: histogram(
-                &registry,
-                "flywheel_agent_forward_duration_seconds",
-                "Time from agent request receipt until response headers are ready.",
-                request_buckets(),
-            )?,
-            forward_failures: int_counter(
-                &registry,
-                "flywheel_agent_forward_failures_total",
-                "Shard connection failures and send timeouts.",
-            )?,
-            synthesized_misses: int_counter(
-                &registry,
-                "flywheel_agent_synthesized_misses_total",
-                "Build-cache misses synthesized without a shard response.",
-            )?,
-            synthesized_bypasses: int_counter(
-                &registry,
-                "flywheel_agent_synthesized_write_bypasses_total",
-                "Build-cache write successes synthesized without storing the body.",
-            )?,
-            unavailable: int_counter(
-                &registry,
-                "flywheel_agent_unavailable_total",
-                "Non-build-cache requests that could not reach an owner.",
-            )?,
-            ejections: int_counter(
-                &registry,
-                "flywheel_agent_ejections_total",
-                "Shard ejections from the routing ring.",
-            )?,
-            prefetch_requests: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_requests_total",
-                "Prefetch requests received by the routing agent.",
-            )?,
-            prefetch_hits: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_hits_total",
-                "Prefetch requests answered successfully by a shard.",
-            )?,
-            prefetch_misses: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_misses_total",
-                "Prefetch requests answered with a cache miss.",
-            )?,
-            prefetch_unavailable: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_unavailable_total",
-                "Prefetch requests unavailable because no shard produced a cache response.",
-            )?,
-            prefetch_response_bytes: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_response_bytes_total",
-                "Prefetch response bytes actually streamed through the agent.",
-            )?,
-            prefetch_in_flight: int_gauge(
-                &registry,
-                "flywheel_agent_prefetch_in_flight",
-                "Prefetch response bodies currently streaming through the agent.",
-            )?,
-            prefetch_completed: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_completed_total",
-                "Prefetch response bodies streamed to completion.",
-            )?,
-            prefetch_cancelled: int_counter(
-                &registry,
-                "flywheel_agent_prefetch_cancelled_total",
-                "Prefetch response bodies dropped before completion.",
-            )?,
-            prefetch_transfer_duration: histogram(
-                &registry,
-                "flywheel_agent_prefetch_transfer_duration_seconds",
-                "Prefetch response body lifetime through the agent.",
-                transfer_buckets(),
-            )?,
-            ring_members: int_gauge(
-                &registry,
-                "flywheel_agent_ring_members",
-                "Members in the current routing ring.",
-            )?,
-            ring_ejected: int_gauge(
-                &registry,
-                "flywheel_agent_ring_ejected",
-                "Members currently ejected from the routing ring.",
-            )?,
-            registry,
-        })
-    }
-
-    fn encode(&self, members: usize, ejected: usize) -> prometheus::Result<Vec<u8>> {
-        self.ring_members.set(saturating_i64(members as u64));
-        self.ring_ejected.set(saturating_i64(ejected as u64));
-        encode_registry(&self.registry)
-    }
-}
-
-impl PrefetchRecorder for AgentMetrics {
-    fn prefetch_started(&self) -> i64 {
-        self.prefetch_requests.inc();
-        self.prefetch_in_flight.inc();
-        self.prefetch_in_flight.get()
-    }
-
-    /// The agent classifies a prefetch where it learns the outcome — a forwarded
-    /// response, an empty ring, or a send failure — so there is nothing left to
-    /// record once the body is on its way back.
-    fn prefetch_response(&self, _status: u16) {}
-
-    fn prefetch_finished(&self, duration: Duration, bytes: u64, completed: bool) {
-        self.prefetch_in_flight.dec();
-        self.prefetch_response_bytes.inc_by(bytes);
-        self.prefetch_transfer_duration
-            .observe(duration.as_secs_f64());
-        if completed {
-            self.prefetch_completed.inc();
-        } else {
-            self.prefetch_cancelled.inc();
-        }
-    }
-}
-
-fn request_buckets() -> Vec<f64> {
-    vec![
-        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
-    ]
 }

@@ -399,21 +399,14 @@ async fn download_object(
     if super::file_has_size(&path, entry.size).await {
         return Ok(None);
     }
-    let response = client
+    let request = client
         .get(base.join(&super::go_action_key(action))?)
         .header(REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH)
         .header(REQUEST_PREFETCH_CONCURRENCY_HEADER, concurrency)
-        .header(REQUEST_SESSION_HEADER, manifest_key)
-        .send()
-        .await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        .header(REQUEST_SESSION_HEADER, manifest_key);
+    let Some(response) = super::send_get_request(request, "prefetch GET").await? else {
         return Ok(None);
-    }
-    anyhow::ensure!(
-        response.status().is_success(),
-        "prefetch GET returned {}",
-        response.status()
-    );
+    };
     let temporary = super::temporary_path(directory);
     if let Err(error) = spool_verified(response, &temporary, entry).await {
         let _ = tokio::fs::remove_file(&temporary).await;
