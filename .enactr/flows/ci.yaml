@@ -19,7 +19,7 @@ actions:
     actions:
       - label: Format
         key: fmt
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
         command: |
           set -eu
           rustup component add rustfmt
@@ -27,7 +27,7 @@ actions:
 
       - label: Clippy
         key: clippy
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
         timeout: 30m
         command: |
           set -eu
@@ -41,7 +41,7 @@ actions:
     actions:
       - label: Test
         key: test
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
         timeout: 40m
         command: |
           set -eu
