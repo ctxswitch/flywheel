@@ -484,13 +484,20 @@ async fn send_get(
     base: &reqwest::Url,
     key: &str,
 ) -> anyhow::Result<Option<reqwest::Response>> {
-    let response = client.get(base.join(key)?).send().await?;
+    send_get_request(client.get(base.join(key)?), "cache GET").await
+}
+
+async fn send_get_request(
+    request: reqwest::RequestBuilder,
+    label: &str,
+) -> anyhow::Result<Option<reqwest::Response>> {
+    let response = request.send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     anyhow::ensure!(
         response.status().is_success(),
-        "cache GET returned {}",
+        "{label} returned {}",
         response.status()
     );
     Ok(Some(response))

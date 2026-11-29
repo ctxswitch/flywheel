@@ -7,10 +7,9 @@ use crate::{
     cache::{CacheError, CacheService},
     proxy::ProxyService,
     telemetry::{
-        MakeRequestUlid, Metrics, PrefetchObservation, REQUEST_ID_HEADER, metrics_response,
-        observe_prefetch_body, request_id,
+        Metrics, PrefetchObservation, metrics_response, observe_prefetch_body, request_id,
     },
-    transport::routes::classify_route,
+    transport::{routes::classify_route, with_http_tracing},
 };
 use axum::{
     Router,
@@ -22,12 +21,6 @@ use axum::{
     routing::get,
 };
 use std::{borrow::Cow, sync::Arc, time::Instant};
-use tower::ServiceBuilder;
-use tower_http::{
-    LatencyUnit,
-    request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
-    trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer},
-};
 
 pub struct AppState {
     pub cache: Arc<CacheService>,
@@ -111,35 +104,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(packages::cargo_crate),
         );
     let request_metrics = Arc::clone(&state.metrics);
-    router
-        .layer(middleware::from_fn_with_state(
+    with_http_tracing(
+        router.layer(middleware::from_fn_with_state(
             request_metrics,
             count_request,
-        ))
-        .layer(
-            ServiceBuilder::new()
-                .layer(SetRequestIdLayer::new(
-                    REQUEST_ID_HEADER.clone(),
-                    MakeRequestUlid,
-                ))
-                .layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(server_request_span)
-                        .on_request(())
-                        .on_response(
-                            DefaultOnResponse::new()
-                                .level(tracing::Level::DEBUG)
-                                .latency_unit(LatencyUnit::Millis),
-                        )
-                        .on_failure(
-                            DefaultOnFailure::new()
-                                .level(tracing::Level::ERROR)
-                                .latency_unit(LatencyUnit::Millis),
-                        ),
-                )
-                .layer(PropagateRequestIdLayer::new(REQUEST_ID_HEADER.clone())),
-        )
-        .with_state(state)
+        )),
+        server_request_span,
+    )
+    .with_state(state)
 }
 
 fn server_request_span(request: &Request) -> tracing::Span {
