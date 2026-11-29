@@ -1,7 +1,6 @@
 use flywheel::{
     artifact::{ArtifactId, Digest},
     cacheprog::session::{UsedEntry, compose_label, merge_manifest, parse_module_path},
-    channel::{ChannelId, ChannelToken},
     manifest::{
         MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
     },
@@ -19,31 +18,6 @@ fn artifact_identity_accepts_only_canonical_sha256() {
     assert!(ArtifactId::parse("sha512", hex).is_err());
     assert!(ArtifactId::parse("sha256", &hex.to_uppercase()).is_err());
     assert!(Digest::parse("abcd").is_err());
-}
-
-#[test]
-fn channel_ids_round_trip_as_canonical_ulids() {
-    assert_eq!(ChannelId::DEFAULT.to_string(), "00000000000000000000000000");
-    assert_eq!(ChannelId::default(), ChannelId::DEFAULT);
-    let channel = ChannelId::new();
-    let encoded = channel.to_string();
-
-    assert_eq!(encoded.len(), 26);
-    assert_eq!(encoded.parse::<ChannelId>().unwrap(), channel);
-    assert!(encoded.to_lowercase().parse::<ChannelId>().is_err());
-    for _ in 0..1024 {
-        assert_ne!(ChannelId::new(), ChannelId::DEFAULT);
-    }
-}
-
-#[test]
-fn channel_tokens_verify_without_storing_the_secret() {
-    let issued = ChannelToken::generate();
-    let digest = issued.digest();
-
-    assert!(digest.verify(issued.expose()));
-    assert!(!digest.verify("flywheel_not-the-token"));
-    assert!(!format!("{digest:?}").contains(issued.expose()));
 }
 
 #[test]

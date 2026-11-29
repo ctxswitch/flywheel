@@ -26,8 +26,9 @@ No external database or object store is required.
 - Disk loss, shard replacement, and shard membership changes produce cache misses.
 - Raw artifacts and Bazel CAS writes are crash-durable on the accepting disk.
 - Generic build-cache, Bazel action-cache, and package-proxy entries are best effort.
-- Channels provide cache isolation, access policy, retention, and deletion lifecycle.
-- The optional routing agent distributes Default Channel traffic across independent shards.
+- Flywheel serves plain, unauthenticated HTTP; TLS termination and access control belong
+  at the deployment network boundary.
+- The optional routing agent distributes traffic across independent shards.
 
 Flywheel is a cache, not a system of record. Every client must be able to regenerate or
 refetch missing data.
@@ -67,8 +68,6 @@ curl --fail --silent --show-error \
 ```
 
 ## Client configuration
-
-The following examples use the open Default Channel on a local replica.
 
 ### Go build cache
 
@@ -114,27 +113,10 @@ registry = "sparse+http://127.0.0.1:8080/proxy/cargo/index/"
 ```
 
 Package proxies are read-only. Missing packages are fetched from the configured upstream,
-cached locally when capacity permits, and returned through the same channel.
+cached locally when capacity permits, and returned directly.
 
-Authentication, fallback behavior, custom channels, and protocol-specific configuration
-are covered in the [client operations guide](docs/operations.md#client-configuration-overview).
-
-## Channels
-
-A channel is the isolation and lifecycle boundary for cached data.
-
-| Channel type | Access | Intended use |
-| --- | --- | --- |
-| Default | Open | Shared cache protected by the deployment network boundary |
-| Open custom | Open | Separate retention and cleanup without application credentials |
-| Protected | Token | Separate retention and cleanup with application authentication |
-
-Access type is fixed at channel creation. Retention can be changed later. Deletion fences
-new writes, removes cached data, and resumes after restart if interrupted. Protected
-channel tokens are returned once and cannot be recovered or rotated.
-
-Flywheel serves plain HTTP. TLS termination and registry-level access control belong at the
-deployment boundary. Detailed procedures are in [channel administration](docs/operations.md#channel-administration).
+Fallback behavior and protocol-specific configuration are covered in the
+[client operations guide](docs/operations.md#client-configuration-overview).
 
 ## Kubernetes
 
@@ -164,9 +146,6 @@ watermarks against each shard volume.
 | Shared agent | Agent Deployment and ClusterIP Service managed by the chart |
 | Pod-local agent | Agent sidecar in each build Pod; chart manages shards and discovery |
 
-The routing agent currently serves the Default Channel only. Custom channels remain on a
-single-replica boundary until a shared channel control plane exists.
-
 Deployment values and rollout constraints are documented in the [Helm chart guide](charts/flywheel/README.md).
 The complete sidecar manifest is in the [sidecar runbook](docs/operations.md#pod-local-agent-sidecar).
 
@@ -187,10 +166,10 @@ welcome under the process in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Document | Contents |
 | --- | --- |
-| [Architecture](docs/architecture.md) | Publication, storage, channels, eviction, package rewriting, and scaling boundaries |
+| [Architecture](docs/architecture.md) | Publication, storage, eviction, package rewriting, and scaling boundaries |
 | [Operations](docs/operations.md) | Configuration, clients, capacity, metrics, recovery, Helm, and sidecars |
 | [Helm chart](charts/flywheel/README.md) | Storage, scheduling, security, networking, monitoring, and values |
-| [Domain language](CONTEXT.md) | Channel terminology and invariants |
+| [Domain language](CONTEXT.md) | Cache terminology and invariants |
 | [Recency-aware eviction ADR](docs/adr/0001-keep-recency-aware-eviction.md) | Retention and eviction decision record |
 
 ## Community and license

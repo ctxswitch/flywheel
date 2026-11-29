@@ -1,7 +1,6 @@
 use super::Reserver;
 use crate::{
     artifact::{ArtifactId, Digest, StoredEncoding},
-    channel::ChannelId,
     storage::metadata::Durability,
 };
 use async_compression::tokio::write::ZstdEncoder;
@@ -9,7 +8,6 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
@@ -183,12 +181,6 @@ pub struct StagedArtifact {
     reservation: Reservation,
 }
 
-impl StagedArtifact {
-    pub(crate) async fn discard(self) {
-        self.reservation.discard().await;
-    }
-}
-
 /// Whether staging installed a new body or found the content-addressed body already
 /// present. The reservation is released for `Existing` and committed for `Created`.
 pub enum FilePublication {
@@ -253,10 +245,8 @@ impl ArtifactFiles {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn stage<S, E>(
         &self,
-        channel: ChannelId,
         mut stream: S,
         max_bytes: u64,
         content_length: Option<u64>,
@@ -282,7 +272,6 @@ impl ArtifactFiles {
         }
         let (path, digest, len, stored_len) = match self
             .stage_reserved(
-                channel,
                 &mut stream,
                 max_bytes,
                 &mut reservation,
@@ -312,7 +301,6 @@ impl ArtifactFiles {
     /// every filesystem and stream operation.
     async fn stage_reserved<S, E>(
         &self,
-        channel: ChannelId,
         stream: &mut S,
         max_bytes: u64,
         reservation: &mut Reservation,
@@ -323,7 +311,7 @@ impl ArtifactFiles {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
     {
-        let directory = self.channel_dir(channel).join("tmp");
+        let directory = self.root.join("tmp");
         tokio::fs::create_dir_all(&directory).await?;
         let path = directory.join(format!("{}.part", ulid::Ulid::new()));
         // Arm cleanup before opening: cancellation while the open is in flight treats
@@ -387,7 +375,6 @@ impl ArtifactFiles {
     /// reservation so the caller can commit it once metadata is written.
     pub async fn publish(
         &self,
-        channel: ChannelId,
         artifact: ArtifactId,
         staged: StagedArtifact,
         durability: Durability,
@@ -399,14 +386,7 @@ impl ArtifactFiles {
             ..
         } = staged;
         let created = match self
-            .publish_reserved(
-                channel,
-                artifact,
-                &staged_path,
-                digest,
-                &mut reservation,
-                durability,
-            )
+            .publish_reserved(artifact, &staged_path, digest, &mut reservation, durability)
             .await
         {
             Ok(created) => created,
@@ -427,7 +407,6 @@ impl ArtifactFiles {
     /// installed the body, as opposed to finding it already published.
     async fn publish_reserved(
         &self,
-        channel: ChannelId,
         artifact: ArtifactId,
         staged_path: &Path,
         digest: Digest,
@@ -437,7 +416,7 @@ impl ArtifactFiles {
         if digest != artifact.digest() {
             return Err(LocalError::DigestMismatch);
         }
-        let final_path = self.path(channel, artifact);
+        let final_path = self.path(artifact);
         let parent = final_path.parent().expect("artifact path has a parent");
         tokio::fs::create_dir_all(parent).await?;
         if tokio::fs::try_exists(&final_path).await? {
@@ -472,10 +451,10 @@ impl ArtifactFiles {
         Ok(true)
     }
 
-    pub fn path(&self, channel: ChannelId, artifact: ArtifactId) -> PathBuf {
+    pub fn path(&self, artifact: ArtifactId) -> PathBuf {
         let digest = artifact.digest().to_string();
         // Two-level sharding keeps any single directory manageable at high cardinality.
-        self.channel_dir(channel)
+        self.root
             .join("sha256")
             .join(&digest[0..2])
             .join(&digest[2..4])
@@ -492,8 +471,8 @@ impl ArtifactFiles {
         Ok(())
     }
 
-    pub async fn remove(&self, channel: ChannelId, artifact: ArtifactId) -> Result<(), LocalError> {
-        match tokio::fs::remove_file(self.path(channel, artifact)).await {
+    pub async fn remove(&self, artifact: ArtifactId) -> Result<(), LocalError> {
+        match tokio::fs::remove_file(self.path(artifact)).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -501,72 +480,34 @@ impl ArtifactFiles {
     }
 
     pub async fn remove_temporary_files(&self) -> Result<(), LocalError> {
-        let mut channels = match tokio::fs::read_dir(&self.root).await {
+        let directory = self.root.join("tmp");
+        let mut files = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        while let Some(channel) = channels.next_entry().await? {
-            let directory = channel.path().join("tmp");
-            let mut files = match tokio::fs::read_dir(&directory).await {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            while let Some(file) = files.next_entry().await? {
-                if file.file_type().await?.is_file() {
-                    tokio::fs::remove_file(file.path()).await?;
-                }
+        while let Some(file) = files.next_entry().await? {
+            if file.file_type().await?.is_file() {
+                tokio::fs::remove_file(file.path()).await?;
             }
         }
         Ok(())
     }
 
-    /// Walks up to `limit` final artifact files across all channels, returning their
-    /// identities so recovery can point-read each against metadata. Bounded so it never
-    /// enumerates the whole catalog; callers self-heal what they find.
-    pub async fn orphan_scan(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<(ChannelId, ArtifactId)>, LocalError> {
+    /// Walks up to `limit` final artifact files, returning their identities so recovery
+    /// can point-read each against metadata. Bounded so it never enumerates the whole
+    /// catalog; callers self-heal what they find.
+    pub async fn orphan_scan(&self, limit: usize) -> Result<Vec<ArtifactId>, LocalError> {
         let mut found = Vec::new();
-        let mut channels = match tokio::fs::read_dir(&self.root).await {
+        let sha256_dir = self.root.join("sha256");
+        let mut prefixes = match tokio::fs::read_dir(&sha256_dir).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
             Err(error) => return Err(error.into()),
         };
-        while let Some(entry) = channels.next_entry().await? {
-            if found.len() >= limit {
-                break;
-            }
-            if !entry.file_type().await?.is_dir() {
-                continue;
-            }
-            let component = entry.file_name();
-            let component = component.to_string_lossy();
-            let channel = ChannelId::from_str(&component)
-                .map_err(|_| LocalError::InvalidChannelDirectory(component.into_owned()))?;
-            self.scan_channel_files(channel, entry.path().join("sha256"), limit, &mut found)
-                .await?;
-        }
-        Ok(found)
-    }
-
-    async fn scan_channel_files(
-        &self,
-        channel: ChannelId,
-        sha256_dir: PathBuf,
-        limit: usize,
-        found: &mut Vec<(ChannelId, ArtifactId)>,
-    ) -> Result<(), LocalError> {
-        let mut prefixes = match tokio::fs::read_dir(&sha256_dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
         while let Some(prefix) = prefixes.next_entry().await? {
             if found.len() >= limit {
-                return Ok(());
+                return Ok(found);
             }
             if !prefix.file_type().await?.is_dir() {
                 continue;
@@ -574,7 +515,7 @@ impl ArtifactFiles {
             let mut subprefixes = tokio::fs::read_dir(prefix.path()).await?;
             while let Some(subprefix) = subprefixes.next_entry().await? {
                 if found.len() >= limit {
-                    return Ok(());
+                    return Ok(found);
                 }
                 if !subprefix.file_type().await?.is_dir() {
                     continue;
@@ -582,7 +523,7 @@ impl ArtifactFiles {
                 let mut files = tokio::fs::read_dir(subprefix.path()).await?;
                 while let Some(file) = files.next_entry().await? {
                     if found.len() >= limit {
-                        return Ok(());
+                        return Ok(found);
                     }
                     if !file.file_type().await?.is_file() {
                         continue;
@@ -590,24 +531,12 @@ impl ArtifactFiles {
                     let digest = file.file_name();
                     let digest = digest.to_string_lossy();
                     if let Ok(artifact) = ArtifactId::parse("sha256", &digest) {
-                        found.push((channel, artifact));
+                        found.push(artifact);
                     }
                 }
             }
         }
-        Ok(())
-    }
-
-    pub async fn remove_channel(&self, channel: ChannelId) -> Result<(), LocalError> {
-        match tokio::fs::remove_dir_all(self.root.join(channel.to_string())).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn channel_dir(&self, channel: ChannelId) -> PathBuf {
-        self.root.join(channel.to_string())
+        Ok(found)
     }
 }
 
@@ -623,8 +552,6 @@ pub enum LocalError {
     OutOfSpace,
     #[error("artifact body does not match its sha256 digest")]
     DigestMismatch,
-    #[error("artifact directory is not a canonical channel ID: {0}")]
-    InvalidChannelDirectory(String),
     #[error("blocking local I/O task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
 }

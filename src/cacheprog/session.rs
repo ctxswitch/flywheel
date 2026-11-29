@@ -230,7 +230,6 @@ const EMPTY_OUTPUT: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 pub async fn run_prefetch(
     client: reqwest::Client,
     base: reqwest::Url,
-    token: Option<String>,
     directory: PathBuf,
     manifest_key: String,
     concurrency: usize,
@@ -239,7 +238,6 @@ pub async fn run_prefetch(
     if let Err(error) = prefetch(
         &client,
         &base,
-        token.as_deref(),
         &directory,
         &manifest_key,
         concurrency,
@@ -254,14 +252,13 @@ pub async fn run_prefetch(
 async fn prefetch(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     manifest_key: &str,
     concurrency: usize,
     state: &SessionState,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    let manifest = match super::send_get(client, base, token, manifest_key).await? {
+    let manifest = match super::send_get(client, base, manifest_key).await? {
         Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
             .ok()
             .filter(|manifest| manifest.version == MANIFEST_VERSION)
@@ -336,7 +333,6 @@ async fn prefetch(
                 match download_object(
                     client,
                     base,
-                    token,
                     directory,
                     manifest_key,
                     concurrency,
@@ -385,7 +381,6 @@ async fn prefetch(
 async fn download_object(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     manifest_key: &str,
     concurrency: usize,
@@ -397,15 +392,13 @@ async fn download_object(
     if super::file_has_size(&path, entry.size).await {
         return Ok(None);
     }
-    let mut request = client
+    let response = client
         .get(base.join(&format!("go-{action}"))?)
         .header(REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH)
         .header(REQUEST_PREFETCH_CONCURRENCY_HEADER, concurrency)
-        .header(REQUEST_SESSION_HEADER, manifest_key);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await?;
+        .header(REQUEST_SESSION_HEADER, manifest_key)
+        .send()
+        .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -456,7 +449,6 @@ async fn spool_verified(
 pub async fn finalize(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     manifest_key: &str,
     state: &SessionState,
 ) {
@@ -465,21 +457,14 @@ pub async fn finalize(
         return;
     }
     let update = async {
-        let stored = match super::send_get(client, base, token, manifest_key).await? {
+        let stored = match super::send_get(client, base, manifest_key).await? {
             Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
                 .ok()
                 .filter(|manifest| manifest.version == MANIFEST_VERSION),
             None => None,
         };
         let merged = merge_manifest(stored, &used, unix_now());
-        super::send_put(
-            client,
-            base,
-            token,
-            manifest_key,
-            serde_json::to_vec(&merged)?,
-        )
-        .await
+        super::send_put(client, base, manifest_key, serde_json::to_vec(&merged)?).await
     };
     match tokio::time::timeout(FINALIZE_TIMEOUT, update).await {
         Ok(Ok(())) => {}

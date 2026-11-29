@@ -4,8 +4,6 @@ use crate::{
         CacheError, CacheService, Durability, PublicationOutcome, PublicationTarget,
         PublishRequest, StoredEncoding,
     },
-    channel::{ChannelError, ChannelId, ChannelLease, ChannelRecord, ChannelService, Lifecycle},
-    config::Config,
     manifest::{
         REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
         REQUEST_SESSION_HEADER,
@@ -21,13 +19,12 @@ use async_compression::tokio::bufread::ZstdDecoder;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{FromRequestParts, MatchedPath, Path, Request, State, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
+    extract::{MatchedPath, Path, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, io::SeekFrom, sync::Arc, time::Instant};
@@ -43,9 +40,7 @@ use tower_http::{
 mod packages;
 
 pub struct AppState {
-    pub config: Config,
     pub cache: Arc<CacheService>,
-    pub channels: Arc<ChannelService>,
     pub proxy: Arc<ProxyService>,
     pub metrics: Arc<Metrics>,
     /// The transport-wide foreground budget. Handlers acquire a permit before
@@ -88,13 +83,43 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .route("/metrics", get(metrics))
-        .route("/channels", post(register_channel))
         .route(
-            "/channels/{channel}",
-            get(get_channel).patch(patch_channel).delete(delete_channel),
+            "/artifacts/{algorithm}/{digest}",
+            get(get_artifact).put(put_artifact),
         )
-        .nest("/channels/{channel}", data_router())
-        .merge(data_router());
+        .route(
+            "/references/{reference}",
+            get(get_reference)
+                .put(put_reference)
+                .delete(delete_reference),
+        )
+        .route(
+            "/build-cache/http/{key}",
+            get(get_http_cache).put(put_http_cache),
+        )
+        .route(
+            "/build-cache/bazel/ac/{hash}",
+            get(get_bazel_ac).put(put_bazel_ac),
+        )
+        .route(
+            "/build-cache/bazel/cas/{hash}",
+            get(get_bazel_cas).put(put_bazel_cas),
+        )
+        .route("/proxy/go/{*path}", get(packages::go))
+        .route("/proxy/python/simple", get(packages::python_simple_root))
+        .route("/proxy/python/simple/", get(packages::python_simple_root))
+        .route("/proxy/python/simple/{*path}", get(packages::python_simple))
+        .route("/proxy/python/files/{encoded}", get(packages::python_file))
+        .route("/proxy/npm/{*path}", get(packages::npm))
+        .route(
+            "/proxy/cargo/index/config.json",
+            get(packages::cargo_config),
+        )
+        .route("/proxy/cargo/index/{*path}", get(packages::cargo_index))
+        .route(
+            "/proxy/cargo/crates/{crate}/{version}/download",
+            get(packages::cargo_crate),
+        );
     let request_metrics = Arc::clone(&state.metrics);
     router
         .layer(middleware::from_fn_with_state(
@@ -149,12 +174,8 @@ fn server_request_span(request: &Request) -> tracing::Span {
 /// assembled.
 fn server_request_identity(request: &Request) -> (&str, Cow<'_, str>) {
     let path = request.uri().path();
-    let raw_segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    let segments = match raw_segments.as_slice() {
-        ["channels", _channel, rest @ ..] => rest,
-        rest => rest,
-    };
-    match segments {
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match segments.as_slice() {
         ["artifacts", _algorithm, digest] => ("artifact", Cow::Borrowed(*digest)),
         ["build-cache", "bazel", "cas", hash] => ("artifact", Cow::Borrowed(*hash)),
         ["build-cache", "bazel", "ac", hash] => ("bazel-action", Cow::Borrowed(*hash)),
@@ -171,54 +192,6 @@ fn server_request_identity(request: &Request) -> (&str, Cow<'_, str>) {
             Cow::Borrowed(""),
         ),
     }
-}
-
-fn data_router() -> Router<Arc<AppState>> {
-    Router::new()
-        .route(
-            "/artifacts/{algorithm}/{digest}",
-            get(get_artifact).put(put_artifact),
-        )
-        .route(
-            "/references/{reference}",
-            get(get_reference)
-                .put(put_reference)
-                .delete(delete_reference),
-        )
-        .route(
-            "/build-cache/http/{key}",
-            get(get_http_cache).put(put_http_cache),
-        )
-        .route(
-            "/build-cache/bazel/ac/{hash}",
-            get(get_bazel_ac).put(put_bazel_ac),
-        )
-        .route(
-            "/build-cache/bazel/cas/{hash}",
-            get(get_bazel_cas).put(put_bazel_cas),
-        )
-        .route("/proxy/go/{*path}", get(packages::go))
-        .route("/proxy/python/simple", get(packages::python_simple_root))
-        .route("/proxy/python/simple/", get(packages::python_simple_root))
-        .route("/proxy/python/simple/{*path}", get(packages::python_simple))
-        .route("/proxy/python/files/{encoded}", get(packages::python_file))
-        .route("/proxy/npm/{*path}", get(packages::npm))
-        .route(
-            "/proxy/cargo/index/config.json",
-            get(packages::cargo_config),
-        )
-        .route("/proxy/cargo/index/{*path}", get(packages::cargo_index))
-        .route(
-            "/proxy/cargo/crates/{crate}/{version}/download",
-            get(packages::cargo_crate),
-        )
-}
-
-/// The `{channel}` capture every data route may carry. Present on the `/channels/{id}`
-/// prefixed forms and absent on the bare ones, which resolve to the default channel.
-#[derive(Deserialize)]
-struct ChannelPath {
-    channel: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -240,57 +213,6 @@ struct KeyPath {
 #[derive(Deserialize)]
 struct HashPath {
     hash: String,
-}
-
-pub(super) struct ChannelContext {
-    pub channel: ChannelId,
-    /// Set only when the request came in under an explicit `/channels/{id}` prefix.
-    /// The bare routes resolve to the default channel and carry no prefix.
-    scope: Option<ChannelId>,
-    pub access_control: bool,
-}
-
-/// Resolves and authorizes the channel a data request addresses, so every data handler
-/// gets it by taking a `ChannelContext` argument instead of repeating the lookup.
-///
-/// The `{channel}` capture is read through `Path`, which borrows the captured
-/// parameters out of the request extensions rather than taking them, so a handler can
-/// still extract its own `Path<T>` for the rest of the route.
-impl FromRequestParts<Arc<AppState>> for ChannelContext {
-    type Rejection = Response;
-
-    #[allow(clippy::result_large_err)]
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> Result<Self, Self::Rejection> {
-        let Path(ChannelPath { channel }) = Path::<ChannelPath>::from_request_parts(parts, state)
-            .await
-            .map_err(|_| invalid_channel())?;
-        let Some(channel) = channel else {
-            return Ok(Self {
-                channel: ChannelId::DEFAULT,
-                scope: None,
-                access_control: false,
-            });
-        };
-        let record = authorize_channel(state, &channel, &parts.headers).await?;
-        Ok(Self {
-            channel: record.id,
-            scope: Some(record.id),
-            access_control: record.access.is_protected(),
-        })
-    }
-}
-
-impl ChannelContext {
-    /// The path prefix rewritten package URLs must carry to route back to this
-    /// channel. Only the package-proxy handlers rewrite URLs, so it is built on
-    /// demand rather than on every request.
-    pub(super) fn route_prefix(&self) -> String {
-        self.scope
-            .map_or_else(String::new, |channel| format!("/channels/{channel}"))
-    }
 }
 
 async fn live() -> StatusCode {
@@ -371,7 +293,6 @@ async fn count_request(
 
 async fn put_artifact(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<ArtifactPath>,
     headers: HeaderMap,
     body: Body,
@@ -386,7 +307,6 @@ async fn put_artifact(
     match state
         .cache
         .publish(PublishRequest {
-            channel: context.channel,
             target: PublicationTarget::ById(artifact),
             content_type: content_type(&headers),
             stream: body.into_data_stream(),
@@ -406,7 +326,6 @@ async fn put_artifact(
 
 async fn get_artifact(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<ArtifactPath>,
     method: Method,
     headers: HeaderMap,
@@ -414,19 +333,11 @@ async fn get_artifact(
     let Ok(artifact) = ArtifactId::parse(&path.algorithm, &path.digest) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    serve_artifact(
-        state,
-        context.channel,
-        artifact,
-        headers,
-        method == Method::HEAD,
-    )
-    .await
+    serve_artifact(state, artifact, headers, method == Method::HEAD).await
 }
 
 async fn serve_artifact(
     state: Arc<AppState>,
-    channel: ChannelId,
     artifact: ArtifactId,
     headers: HeaderMap,
     head: bool,
@@ -434,7 +345,7 @@ async fn serve_artifact(
     let Some(permit) = acquire_foreground(&state) else {
         return busy_response();
     };
-    let located = match state.cache.locate(channel, artifact).await {
+    let located = match state.cache.locate(artifact).await {
         Ok(Some(located)) => located,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
@@ -548,20 +459,11 @@ struct ArtifactBinding {
     digest: String,
 }
 
-/// The one data handler that takes its `ChannelContext` as a `Result`: extractors run
-/// before the body, so rejecting here would answer a syntactically broken request with
-/// a channel error. Holding the rejection until the body has parsed keeps a malformed
-/// payload a 400 whatever the channel's access control says.
 async fn put_reference(
     State(state): State<Arc<AppState>>,
-    context: Result<ChannelContext, Response>,
     Path(path): Path<ReferencePath>,
     Json(binding): Json<ArtifactBinding>,
 ) -> Response {
-    let context = match context {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
     let Ok(reference) = Reference::parse(path.reference) else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -581,15 +483,10 @@ async fn put_reference(
     };
     match state
         .cache
-        .bind_reference(context.channel, reference.into_string(), artifact)
+        .bind_reference(reference.into_string(), artifact)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(CacheError::ChannelDeleting | CacheError::MissingChannel) => api_error(
-            StatusCode::NOT_FOUND,
-            "channel_not_found",
-            "channel does not exist",
-        ),
         Err(error) => {
             tracing::error!(error = %error, "reference update failed");
             api_error(
@@ -603,7 +500,6 @@ async fn put_reference(
 
 async fn get_reference(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<ReferencePath>,
 ) -> Response {
     let Ok(reference) = Reference::parse(path.reference) else {
@@ -616,11 +512,7 @@ async fn get_reference(
     let Some(_permit) = acquire_foreground(&state) else {
         return busy_response();
     };
-    match state
-        .cache
-        .resolve_reference(context.channel, reference.as_str())
-        .await
-    {
+    match state.cache.resolve_reference(reference.as_str()).await {
         Ok(Some(record)) => Json(ArtifactBinding {
             algorithm: ArtifactId::ALGORITHM.to_owned(),
             digest: record.artifact.digest().to_string(),
@@ -644,7 +536,6 @@ async fn get_reference(
 
 async fn delete_reference(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<ReferencePath>,
 ) -> Response {
     let Ok(reference) = Reference::parse(path.reference) else {
@@ -657,17 +548,8 @@ async fn delete_reference(
     let Some(_permit) = acquire_foreground(&state) else {
         return busy_response();
     };
-    match state
-        .cache
-        .delete_reference(context.channel, reference.as_str())
-        .await
-    {
+    match state.cache.delete_reference(reference.as_str()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(CacheError::ChannelDeleting | CacheError::MissingChannel) => api_error(
-            StatusCode::NOT_FOUND,
-            "channel_not_found",
-            "channel does not exist",
-        ),
         Err(error) => {
             tracing::error!(error = %error, "reference deletion failed");
             api_error(
@@ -751,249 +633,12 @@ fn api_error(status: StatusCode, code: &'static str, message: &'static str) -> R
     (status, Json(ErrorBody { code, message })).into_response()
 }
 
-#[derive(Deserialize)]
-struct RegisterChannel {
-    access_control: Option<bool>,
-    expiry_seconds: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchChannel {
-    expiry_seconds: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct ChannelView {
-    channel: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
-    access_control: bool,
-    expiry_seconds: u64,
-    state: Lifecycle,
-}
-
-impl ChannelView {
-    fn from_record(record: &ChannelRecord, token: Option<String>) -> Self {
-        Self {
-            channel: record.id.to_string(),
-            token,
-            access_control: record.access.is_protected(),
-            expiry_seconds: record.expiry_seconds,
-            state: record.state,
-        }
-    }
-}
-
-async fn register_channel(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<RegisterChannel>,
-) -> Response {
-    let protected = request.access_control.unwrap_or(false);
-    let expiry_seconds = request
-        .expiry_seconds
-        .unwrap_or(state.config.default_expiry_seconds);
-    if expiry_seconds == 0 {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_policy",
-            "expiry must be positive",
-        );
-    }
-    match state.channels.register(protected, expiry_seconds).await {
-        Ok(issued) => (
-            StatusCode::CREATED,
-            Json(ChannelView::from_record(
-                &issued.record,
-                issued.token.as_ref().map(|token| token.expose().to_owned()),
-            )),
-        )
-            .into_response(),
-        Err(error) => channel_failure(error),
-    }
-}
-
-async fn get_channel(
-    State(state): State<Arc<AppState>>,
-    Path(channel): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let record = match authorize_channel(&state, &channel, &headers).await {
-        Ok(record) => record,
-        Err(response) => return response,
-    };
-    Json(ChannelView::from_record(&record, None)).into_response()
-}
-
-async fn patch_channel(
-    State(state): State<Arc<AppState>>,
-    Path(channel): Path<String>,
-    headers: HeaderMap,
-    payload: Result<Json<PatchChannel>, JsonRejection>,
-) -> Response {
-    let Json(patch) = match payload {
-        Ok(patch) => patch,
-        Err(_) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_patch",
-                "only expiry_seconds may be changed",
-            );
-        }
-    };
-    let mut lease = match channel_lease(&state, &channel, &headers).await {
-        Ok(lease) => lease,
-        Err(response) => return response,
-    };
-    let expiry_seconds = patch.expiry_seconds.unwrap_or(lease.record.expiry_seconds);
-    if expiry_seconds == 0 {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_policy",
-            "expiry must be positive",
-        );
-    }
-    match state
-        .channels
-        .update_expiry(&mut lease, expiry_seconds)
-        .await
-    {
-        Ok(()) => Json(ChannelView::from_record(&lease.record, None)).into_response(),
-        Err(error) => channel_failure(error),
-    }
-}
-
-async fn delete_channel(
-    State(state): State<Arc<AppState>>,
-    Path(channel): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let Ok(channel) = channel.parse::<ChannelId>() else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_channel",
-            "channel identifier is invalid",
-        );
-    };
-    let credential = credential(&headers);
-    match state.channels.delete(channel, credential.as_deref()).await {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
-        Err(error) => channel_failure(error),
-    }
-}
-
-#[allow(clippy::result_large_err)]
-async fn channel_lease(
-    state: &Arc<AppState>,
-    channel: &str,
-    headers: &HeaderMap,
-) -> Result<ChannelLease, Response> {
-    let channel = channel
-        .parse::<ChannelId>()
-        .map_err(|_| invalid_channel())?;
-    state
-        .channels
-        .authorize_with_lease(channel, credential(headers).as_deref())
-        .await
-        .map_err(|error| channel_denied(state, error))
-}
-
-/// Validates channel credentials and `active` state without taking the lifecycle gate.
-/// Reads remain lock-free, while uploads acquire their deletion fence only at commit.
-#[allow(clippy::result_large_err)]
-async fn authorize_channel(
-    state: &Arc<AppState>,
-    channel: &str,
-    headers: &HeaderMap,
-) -> Result<ChannelRecord, Response> {
-    let channel = channel
-        .parse::<ChannelId>()
-        .map_err(|_| invalid_channel())?;
-    state
-        .channels
-        .authorize(channel, credential(headers).as_deref())
-        .await
-        .map_err(|error| channel_denied(state, error))
-}
-
-/// The response for a rejected channel authorization, counting the denials that were
-/// credential failures rather than missing or deleting channels.
-fn channel_denied(state: &Arc<AppState>, error: ChannelError) -> Response {
-    if matches!(error, ChannelError::Unauthorized) {
-        state.metrics.authorization_denial();
-    }
-    channel_failure(error)
-}
-
-fn invalid_channel() -> Response {
-    api_error(
-        StatusCode::BAD_REQUEST,
-        "invalid_channel",
-        "channel identifier is invalid",
-    )
-}
-
-fn credential(headers: &HeaderMap) -> Option<String> {
-    let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    if let Some(token) = authorization.strip_prefix("Bearer ") {
-        return Some(token.to_owned());
-    }
-    if let Some(encoded) = authorization.strip_prefix("Basic ") {
-        let decoded = STANDARD.decode(encoded).ok()?;
-        let decoded = std::str::from_utf8(&decoded).ok()?;
-        return Some(decoded.split_once(':')?.1.to_owned());
-    }
-    // Cargo's registry credential-provider protocol sends the token itself as the
-    // Authorization value, without an HTTP authentication scheme.
-    authorization
-        .starts_with("flywheel_")
-        .then(|| authorization.to_owned())
-}
-
-fn channel_failure(error: ChannelError) -> Response {
-    match error {
-        // A channel being deleted is indistinguishable from an absent one to a client:
-        // its data is already unreachable and its id will never be reused.
-        ChannelError::NotFound | ChannelError::Deleting => api_error(
-            StatusCode::NOT_FOUND,
-            "channel_not_found",
-            "channel does not exist",
-        ),
-        ChannelError::Unauthorized => {
-            let mut response = api_error(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "channel credentials are required",
-            );
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"flywheel\""),
-            );
-            response
-        }
-        ChannelError::DefaultChannel => api_error(
-            StatusCode::CONFLICT,
-            "default_channel",
-            "the default channel cannot be deleted",
-        ),
-        error => {
-            tracing::error!(error = %error, "channel operation failed");
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "channel operation failed",
-            )
-        }
-    }
-}
-
 fn build_reference(kind: &str, key: &str) -> String {
     format!("build:{kind}:{key}")
 }
 
 async fn put_http_cache(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<KeyPath>,
     headers: HeaderMap,
     body: Body,
@@ -1008,7 +653,6 @@ async fn put_http_cache(
     match state
         .cache
         .publish(PublishRequest {
-            channel: context.channel,
             target: PublicationTarget::ContentAddressed {
                 reference: Some(build_reference("http", &path.key)),
             },
@@ -1027,14 +671,12 @@ async fn put_http_cache(
 
 async fn get_http_cache(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<KeyPath>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
     serve_reference_artifact(
         state,
-        context.channel,
         build_reference("http", &path.key),
         headers,
         method == Method::HEAD,
@@ -1044,7 +686,6 @@ async fn get_http_cache(
 
 async fn serve_reference_artifact(
     state: Arc<AppState>,
-    channel: ChannelId,
     reference: String,
     headers: HeaderMap,
     head: bool,
@@ -1056,10 +697,10 @@ async fn serve_reference_artifact(
         let Some(_permit) = acquire_foreground(&state) else {
             return busy_response();
         };
-        state.cache.resolve_reference(channel, &reference).await
+        state.cache.resolve_reference(&reference).await
     };
     match resolved {
-        Ok(Some(record)) => serve_artifact(state, channel, record.artifact, headers, head).await,
+        Ok(Some(record)) => serve_artifact(state, record.artifact, headers, head).await,
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
             tracing::error!(error = %error, "build-cache reference lookup failed");
@@ -1070,7 +711,6 @@ async fn serve_reference_artifact(
 
 async fn put_bazel_cas(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<HashPath>,
     headers: HeaderMap,
     body: Body,
@@ -1085,7 +725,6 @@ async fn put_bazel_cas(
     match state
         .cache
         .publish(PublishRequest {
-            channel: context.channel,
             target: PublicationTarget::ById(artifact),
             content_type: content_type(&headers),
             stream: body.into_data_stream(),
@@ -1102,7 +741,6 @@ async fn put_bazel_cas(
 
 async fn get_bazel_cas(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<HashPath>,
     method: Method,
     headers: HeaderMap,
@@ -1110,19 +748,11 @@ async fn get_bazel_cas(
     let Ok(artifact) = ArtifactId::parse("sha256", &path.hash) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    serve_artifact(
-        state,
-        context.channel,
-        artifact,
-        headers,
-        method == Method::HEAD,
-    )
-    .await
+    serve_artifact(state, artifact, headers, method == Method::HEAD).await
 }
 
 async fn put_bazel_ac(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<HashPath>,
     headers: HeaderMap,
     body: Body,
@@ -1137,7 +767,6 @@ async fn put_bazel_ac(
     match state
         .cache
         .publish(PublishRequest {
-            channel: context.channel,
             target: PublicationTarget::ContentAddressed {
                 reference: Some(build_reference("bazel-ac", &path.hash)),
             },
@@ -1156,7 +785,6 @@ async fn put_bazel_ac(
 
 async fn get_bazel_ac(
     State(state): State<Arc<AppState>>,
-    context: ChannelContext,
     Path(path): Path<HashPath>,
     method: Method,
     headers: HeaderMap,
@@ -1166,7 +794,6 @@ async fn get_bazel_ac(
     // HTTP build-cache read does.
     serve_reference_artifact(
         state,
-        context.channel,
         build_reference("bazel-ac", &path.hash),
         headers,
         method == Method::HEAD,
@@ -1188,9 +815,6 @@ fn cache_write_failure(state: &Arc<AppState>, error: CacheError) -> Response {
         }
         CacheError::Local(crate::storage::local::LocalError::TooLarge) => {
             StatusCode::PAYLOAD_TOO_LARGE.into_response()
-        }
-        CacheError::ChannelDeleting | CacheError::MissingChannel => {
-            StatusCode::NOT_FOUND.into_response()
         }
         error => {
             tracing::error!(error = %error, "cache write failed");

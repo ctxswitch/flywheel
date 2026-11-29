@@ -279,10 +279,10 @@ fn agent_request_span(request: &Request) -> tracing::Span {
     span
 }
 
-/// Derives the routing object from a bare default-channel request path, mirroring the
-/// bare routes in `transport/http`. The method never contributes to
-/// the key — `GET`, `HEAD`, and `PUT` for one object select the same owner — it
-/// only picks the degradation class for build-cache routes.
+/// Derives the routing object from a request path, mirroring the routes in
+/// `transport/http`. The method never contributes to the key — `GET`, `HEAD`, and
+/// `PUT` for one object select the same owner — it only picks the degradation class
+/// for build-cache routes.
 fn classify(method: &Method, path: &str) -> RoutedKey {
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let (kind, id) = match segments.as_slice() {
@@ -328,7 +328,7 @@ async fn forward(State(state): State<Arc<AgentState>>, request: Request) -> Resp
     state.metrics.requests.inc();
     // Telemetry only: the purpose header separates speculative prefetch traffic
     // from foreground traffic in the counters and is forwarded untouched. It never
-    // affects routing, admission, authorization, or the response.
+    // affects routing, admission, or the response.
     let prefetch = request
         .headers()
         .get(REQUEST_PURPOSE_HEADER)
@@ -371,9 +371,6 @@ async fn forward_request(state: &Arc<AgentState>, request: Request, prefetch: bo
     span.record("operation", routed.kind.as_str());
     span.record("key", routed.id.as_str());
     span.record("class", routed.class.as_str());
-    if request.uri().path() == "/channels" || request.uri().path().starts_with("/channels/") {
-        return StatusCode::NOT_IMPLEMENTED.into_response();
-    }
     let Some(position) = ring::key_position(&routed.kind, &routed.id) else {
         return StatusCode::URI_TOO_LONG.into_response();
     };

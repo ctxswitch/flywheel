@@ -17,12 +17,11 @@ client Pod with:
   FLYWHEEL_AGENT_LISTEN=127.0.0.1:{{ .Values.agent.port }}
   FLYWHEEL_AGENT_SRV={{ include "flywheel.srvName" . }}
 
-Then direct bare cache traffic to http://127.0.0.1:{{ .Values.agent.port }}.
+Then direct cache traffic to http://127.0.0.1:{{ .Values.agent.port }}.
 {{- end }}
 
 Operational constraints:
 
-  * Agent traffic supports only bare routes in the open Default Channel.
   * Each shard owns independent local data; the chart does not replicate it.
   * Scaling or replacing shards remaps keys and temporarily lowers hit rate.
   * PodDisruptionBudgets limit voluntary concurrency but do not make cache data durable.

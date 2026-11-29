@@ -71,8 +71,8 @@ spec:
               value: {{ .Values.shards.dataDir | quote }}
             - name: FLYWHEEL_MAX_UPLOAD_BYTES
               value: {{ .Values.shards.config.maxUploadBytes | quote }}
-            - name: FLYWHEEL_DEFAULT_EXPIRY_SECONDS
-              value: {{ .Values.shards.config.defaultExpirySeconds | quote }}
+            - name: FLYWHEEL_EXPIRY_SECONDS
+              value: {{ .Values.shards.config.expirySeconds | quote }}
             - name: FLYWHEEL_FOREGROUND_CONCURRENCY
               value: {{ .Values.shards.config.foregroundConcurrency | quote }}
             - name: FLYWHEEL_RESERVATION_EXTENT_BYTES

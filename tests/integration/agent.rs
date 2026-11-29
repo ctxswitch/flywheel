@@ -492,23 +492,6 @@ async fn empty_ring_fails_open_for_build_cache_and_unavailable_for_the_rest() {
 }
 
 #[tokio::test]
-async fn agent_rejects_channel_prefixed_routes_until_shared_control_exists() {
-    let resolver = Arc::new(TestResolver::default());
-    let harness = spawn_agent(resolver).await;
-    let response = client()
-        .get(format!(
-            "{}/channels/00000000000000000000000000/artifacts/sha256/{}",
-            harness.base,
-            digest_of(b"unsupported")
-        ))
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
-}
-
-#[tokio::test]
 async fn agents_with_divergent_membership_views_both_serve_safely() {
     let backends = [
         Backend::spawn().await,

@@ -73,7 +73,7 @@
           "required": [
             "logFilter",
             "maxUploadBytes",
-            "defaultExpirySeconds",
+            "expirySeconds",
             "foregroundConcurrency",
             "reservationExtentBytes",
             "lowWatermarkBytes",
@@ -96,7 +96,7 @@
           "properties": {
             "logFilter": { "type": "string", "minLength": 1 },
             "maxUploadBytes": { "$ref": "#/definitions/positiveByteString" },
-            "defaultExpirySeconds": { "$ref": "#/definitions/positiveByteString" },
+            "expirySeconds": { "$ref": "#/definitions/positiveByteString" },
             "foregroundConcurrency": { "$ref": "#/definitions/positiveByteString" },
             "reservationExtentBytes": { "$ref": "#/definitions/positiveByteString" },
             "lowWatermarkBytes": { "$ref": "#/definitions/byteString" },

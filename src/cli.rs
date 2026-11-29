@@ -31,8 +31,8 @@ pub struct ServeArgs {
     pub data_dir: PathBuf,
     #[arg(long, env = "FLYWHEEL_MAX_UPLOAD_BYTES", default_value_t = 10 * 1024 * 1024 * 1024_u64)]
     pub max_upload_bytes: u64,
-    #[arg(long, env = "FLYWHEEL_DEFAULT_EXPIRY_SECONDS", default_value_t = 7 * 24 * 60 * 60_u64)]
-    pub default_expiry_seconds: u64,
+    #[arg(long, env = "FLYWHEEL_EXPIRY_SECONDS", default_value_t = 7 * 24 * 60 * 60_u64)]
+    pub expiry_seconds: u64,
     #[arg(long, env = "FLYWHEEL_FOREGROUND_CONCURRENCY", default_value_t = 256)]
     pub foreground_concurrency: usize,
     #[arg(long, env = "FLYWHEEL_RESERVATION_EXTENT_BYTES", default_value_t = 64 * 1024 * 1024)]
@@ -108,7 +108,7 @@ impl ServeArgs {
         Config {
             data_dir: self.data_dir,
             max_upload_bytes: self.max_upload_bytes,
-            default_expiry_seconds: self.default_expiry_seconds,
+            expiry_seconds: self.expiry_seconds,
             go_upstream: self.go_upstream,
             python_upstream: self.python_upstream,
             npm_upstream: self.npm_upstream,
@@ -162,8 +162,6 @@ pub struct AgentArgs {
 pub struct CacheprogArgs {
     #[arg(long, env = "FLYWHEEL_CACHEPROG_URL")]
     pub url: String,
-    #[arg(long, env = "FLYWHEEL_CACHEPROG_TOKEN")]
-    pub token: Option<String>,
     #[arg(long, env = "FLYWHEEL_CACHEPROG_DIR")]
     pub cache_dir: Option<PathBuf>,
     /// Use a fresh local cache for this process and attempt to delete it on exit.

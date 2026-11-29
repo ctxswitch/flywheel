@@ -35,7 +35,7 @@ shards:
   config:
     logFilter: info
     maxUploadBytes: "10737418240"
-    defaultExpirySeconds: "604800"
+    expirySeconds: "604800"
     foregroundConcurrency: "256"
     reservationExtentBytes: "67108864"
     lowWatermarkBytes: "2147483648"

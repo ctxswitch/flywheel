@@ -18,7 +18,7 @@ pub const MANIFEST_MAX_AGE_SECONDS: u64 = 14 * 24 * 60 * 60;
 
 /// Telemetry-only header naming why a request was sent. The agent counts
 /// speculative traffic separately from foreground traffic; the header never
-/// changes routing, admission, authorization, or the response.
+/// changes routing, admission, or the response.
 pub const REQUEST_PURPOSE_HEADER: &str = "x-flywheel-request-purpose";
 pub const REQUEST_PURPOSE_PREFETCH: &str = "prefetch";
 pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concurrency";

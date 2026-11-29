@@ -1,8 +1,8 @@
 # Flywheel operations
 
-This guide covers deployment, configuration, channel administration, capacity management,
-monitoring, recovery, and the optional routing agent. See
-[architecture.md](architecture.md) for storage and concurrency internals.
+This guide covers deployment, configuration, capacity management, monitoring, recovery,
+and the optional routing agent. See [architecture.md](architecture.md) for storage and
+concurrency internals.
 
 ## Deployment contract
 
@@ -15,7 +15,7 @@ artifact files. Deploy it with these constraints:
 - Use persistent storage when cache warmth must survive process or pod replacement.
 - Size the volume for cached bodies, RocksDB, temporary uploads, and emergency headroom.
 - Put authentication and TLS termination in deployment infrastructure. Flywheel serves
-  plain HTTP and channel tokens are bearer credentials.
+  plain, unauthenticated HTTP.
 - Run the process under a supervisor that restarts it after startup or runtime failure.
 
 There is no remote storage tier, data replication, or supported online backup protocol.
@@ -23,8 +23,7 @@ Losing a replica's disk loses its cache. Raw artifact and Bazel CAS acknowledgem
 durable across a process crash on the same disk; build-cache and package-proxy entries are
 best effort.
 
-Flywheel has no operational mode setting. Channel management and both bare and
-channel-prefixed data routes are always present.
+Flywheel has no operational mode setting.
 
 ## Starting a replica
 
@@ -68,10 +67,9 @@ filtering, use `RUST_LOG=warn` to retain only failures or a directive such as
 container runtime. Collect cacheprog's stderr separately when troubleshooting the helper.
 Flywheel does not rotate or retain log files.
 
-The listener is bound only after the metadata store and artifact root open, the Default
-Channel exists durably, interrupted channel deletions finish, and startup reconciliation
-completes. A startup error leaves the process unavailable rather than accepting traffic in
-a partially initialized state.
+The listener is bound only after the metadata store and artifact root open and startup
+reconciliation completes. A startup error leaves the process unavailable rather than
+accepting traffic in a partially initialized state.
 
 ## Replica configuration
 
@@ -85,12 +83,9 @@ integer byte counts, and time values are integer seconds.
 | `--listen` | `FLYWHEEL_LISTEN` | `127.0.0.1:8080` | HTTP listen address |
 | `--data-dir` | `FLYWHEEL_DATA_DIR` | `./flywheel-data` | RocksDB and artifact root |
 | `--max-upload-bytes` | `FLYWHEEL_MAX_UPLOAD_BYTES` | 10 GiB | Maximum logical body size |
-| `--default-expiry-seconds` | `FLYWHEEL_DEFAULT_EXPIRY_SECONDS` | 604800 (7 days) | Default for new channels and initial Default Channel creation |
+| `--expiry-seconds` | `FLYWHEEL_EXPIRY_SECONDS` | 604800 (7 days) | Soft retention interval for newly published and requeued artifacts |
 | `--foreground-concurrency` | `FLYWHEEL_FOREGROUND_CONCURRENCY` | 256 | Concurrent data operations and active response streams |
 | `--reservation-extent-bytes` | `FLYWHEEL_RESERVATION_EXTENT_BYTES` | 64 MiB | Capacity increment for uploads without a known length |
-
-`default_expiry_seconds` does not overwrite a channel's persisted setting. This includes a
-Default Channel expiry that was patched before restart.
 
 ### Capacity and maintenance
 
@@ -128,7 +123,7 @@ downloads to a host outside that protocol's built-in public origins. A path in t
 does not broaden trust beyond its scheme, host, and port.
 
 Flywheel does not forward a client's `Authorization` header to package upstreams. The
-configured upstreams must therefore be reachable without the caller's channel credential.
+configured upstreams must therefore be reachable directly by the Flywheel replica.
 
 ## Health and process lifecycle
 
@@ -147,23 +142,7 @@ maintenance worker stops, and one final maintenance pass runs. The current binar
 install a separate `SIGTERM` handler; termination by another signal relies on the normal
 crash-recovery guarantees at the next startup.
 
-## HTTP route forms
-
-Every data route is available in both forms:
-
-```text
-http://host:8080/<data-route>
-http://host:8080/channels/<channel-id>/<data-route>
-```
-
-Bare routes select the open Default Channel:
-
-```text
-00000000000000000000000000
-```
-
-An explicitly Default-prefixed route is an alias for the same data, not a separate cache.
-Custom channels are isolated from the Default Channel and from each other.
+## HTTP routes
 
 The route families are:
 
@@ -195,11 +174,10 @@ simply runs cold.
 
 | Status | Meaning |
 | --- | --- |
-| `400 Bad Request` | Invalid channel ID, artifact identity, reference, or channel patch |
-| `401 Unauthorized` | Missing or incorrect protected-channel credential |
+| `400 Bad Request` | Invalid artifact identity or reference |
 | `403 Forbidden` | Package redirect or encoded download targets a disallowed origin |
-| `404 Not Found` | Cache miss, absent channel, or channel in `deleting` |
-| `409 Conflict` | Raw body digest mismatch or attempt to delete the Default Channel |
+| `404 Not Found` | Cache miss or absent reference |
+| `409 Conflict` | Raw body digest mismatch |
 | `413 Payload Too Large` | Upload exceeded `max_upload_bytes` |
 | `429 Too Many Requests` | Foreground or package-upstream concurrency is exhausted |
 | `500 Internal Server Error` | Local storage or metadata operation failed |
@@ -207,123 +185,16 @@ simply runs cold.
 | `503 Service Unavailable` | Readiness failed, or the routing agent has no owner |
 | `507 Insufficient Storage` | Raw artifact or Bazel CAS capacity admission failed |
 
-Errors from channel management use a JSON body with `code` and `message` fields. Data and
-protocol routes may return an empty body when their client protocol does not use that error
-envelope.
+Reference errors use a JSON body with `code` and `message` fields. Data and protocol routes
+may return an empty body when their client protocol does not use that error envelope.
 
-## Channel administration
+## Security checklist
 
-### Default Channel
-
-Inspect the Default Channel explicitly:
-
-```text
-curl -sS http://127.0.0.1:8080/channels/00000000000000000000000000
-```
-
-It is always open and active. Its expiry can be changed:
-
-```text
-curl -sS -X PATCH \
-  -H 'Content-Type: application/json' \
-  -d '{"expiry_seconds":1209600}' \
-  http://127.0.0.1:8080/channels/00000000000000000000000000
-```
-
-Deleting it returns `409 Conflict`. Startup also refuses a persisted Default Channel that
-is protected or not active.
-
-### Register an open channel
-
-`POST /channels` is unauthenticated. Register an open channel with:
-
-```text
-curl -sS -X POST \
-  -H 'Content-Type: application/json' \
-  -d '{"access_control":false,"expiry_seconds":86400}' \
-  http://127.0.0.1:8080/channels
-```
-
-The response is `201 Created` and omits `token`:
-
-```json
-{
-  "channel": "01J2Y8J4F6H8K90M1N2P3Q4R5S",
-  "access_control": false,
-  "expiry_seconds": 86400,
-  "state": "active"
-}
-```
-
-An open ordinary channel has no administrative protection. Any caller that can reach it
-can inspect, modify its expiry, write data, or delete it.
-
-### Register a protected channel
-
-```text
-curl -sS -X POST \
-  -H 'Content-Type: application/json' \
-  -d '{"access_control":true,"expiry_seconds":86400}' \
-  http://127.0.0.1:8080/channels
-```
-
-The response includes the token once:
-
-```json
-{
-  "channel": "01J2Y8J4F6H8K90M1N2P3Q4R5S",
-  "token": "flywheel_<secret>",
-  "access_control": true,
-  "expiry_seconds": 86400,
-  "state": "active"
-}
-```
-
-Store the token immediately in a secret manager. Flywheel persists only its digest and
-cannot display or recover it later. There is no token rotation or access-mode change; create
-a replacement channel when either is required.
-
-Use the token on every data and management request:
-
-```text
-curl -sS \
-  -H 'Authorization: Bearer flywheel_<secret>' \
-  http://127.0.0.1:8080/channels/01J2Y8J4F6H8K90M1N2P3Q4R5S/build-cache/http/example
-```
-
-HTTP Basic authentication is also accepted, with the channel token as the password. This
-is useful for clients that can send Basic credentials but cannot set a Bearer header.
-
-### Inspect, update, and delete
-
-| Operation | Request | Authentication |
-| --- | --- | --- |
-| Inspect | `GET /channels/{id}` | Required for a protected channel |
-| Change retention | `PATCH /channels/{id}` with `{"expiry_seconds": N}` | Required for a protected channel |
-| Delete | `DELETE /channels/{id}` | Required for a protected channel |
-
-`expiry_seconds` must be positive. Unknown patch fields, including `access_control`, return
-`400 Bad Request`.
-
-Deletion persists the channel as `deleting`, fences final writes, removes all channel data,
-and removes the registry record. The request returns `202 Accepted` after that cleanup has
-completed. If the process stops mid-delete, startup resumes the same sequence. A deleting
-channel is presented to clients as `404 Not Found`.
-
-There is no channel-list endpoint. Keep channel IDs and protected tokens in the system that
-provisions them.
-
-### Security checklist
-
-- Restrict `POST /channels` at the network or reverse-proxy boundary if arbitrary callers
-  must not allocate storage. Flywheel has no registry-wide administrator credential.
-- Do not use open ordinary channels for data that requires write or deletion protection.
-- Terminate TLS before traffic crosses an untrusted network; channel tokens grant full
-  access to one channel.
-- Keep protected tokens in secret storage and send them in an authorization header, not a
-  query parameter.
+- Flywheel has no application-level authentication. Enforce network isolation and access
+  control at the network, service-mesh, or reverse-proxy boundary.
+- Terminate TLS before traffic crosses an untrusted network.
 - Restrict access to `/metrics` and health endpoints if deployment metadata must remain
-  private; these endpoints have no application authentication.
+  private.
 - Grant the Flywheel process exclusive filesystem permissions on its data directory.
 - Keep `proxy_allowed_origins` narrow. Each entry authorizes package downloads from the
   entire origin and is part of the proxy's server-side request policy.
@@ -347,12 +218,6 @@ client, not the deployment model for the service as a whole.
 These clients retain their own local caches. Flywheel adds a shared cache in front of the
 configured package upstreams or behind a build tool; it does not replace a package
 manager's lockfile, checksum verification, or local cache.
-
-The examples below use the open Default Channel. To select an ordinary channel, insert
-`/channels/{channel-id}` before the data route. Protected channels additionally require a
-client that can send the token as a Bearer token or as the password in HTTP Basic
-authentication; Cargo may send its registry token without a scheme. The scaled routing
-agent supports only bare Default Channel routes.
 
 ## Raw artifacts and references
 
@@ -416,22 +281,14 @@ reads without publishing local results, add:
 build --remote_upload_local_results=false
 ```
 
-For a protected channel, Bazel can use HTTP Basic authentication in an HTTPS URL. Flywheel
-ignores the Basic username and treats the password as the channel token:
-
-```text
-build --remote_cache=https://flywheel:flywheel_<secret>@cache.example.com/channels/<channel-id>/build-cache/bazel
-```
-
-Inject that setting from CI secret storage rather than committing it to `.bazelrc` or
-printing it in logs. Bazel CAS writes use Flywheel's durable publication contract and fail
-under pressure; action-cache writes are best effort and may be accepted without storage.
-See Bazel's [remote caching documentation](https://bazel.build/remote/caching) for the
-client-side HTTP cache contract and additional build flags.
+Bazel CAS writes use Flywheel's durable publication contract and fail under pressure;
+action-cache writes are best effort and may be accepted without storage. See Bazel's
+[remote caching documentation](https://bazel.build/remote/caching) for the client-side
+HTTP cache contract and additional build flags.
 
 ## Package managers
 
-Use the appropriate bare Default Channel base URL:
+Use the appropriate base URL:
 
 | Client | Flywheel endpoint |
 | --- | --- |
@@ -496,7 +353,7 @@ Flywheel negotiates `application/vnd.pypi.simple.v1+json`,
 cached separately. Project-list links remain under the Simple API route; distribution
 links are rewritten through the file route so wheels and source archives are cached.
 Rewriting retains the distribution hash and also routes core metadata, signatures, and
-provenance through the same channel.
+provenance through Flywheel.
 
 Do not add the public index as `extra-index-url` unless dependency-confusion behavior
 across two indexes is explicitly acceptable. The [Simple Repository API
@@ -521,8 +378,8 @@ registry=http://127.0.0.1:8080/proxy/npm/
 
 Flywheel honors npm's `Accept` negotiation for full metadata and the abbreviated
 `application/vnd.npm.install-v1+json` representation. Each representation has a separate
-cache entry. Scoped package names are supported, and tarball URLs are rewritten so
-downloads retain the incoming bare or channel-prefixed route form.
+cache entry. Scoped package names are supported, and tarball URLs are rewritten through
+`/proxy/npm/-/tarball/`.
 
 The adapter is read-only and limited to package acquisition. Publishing, registry
 management, search, and audit endpoints are not supported. See npm's
@@ -544,47 +401,26 @@ registry = "sparse+http://127.0.0.1:8080/proxy/cargo/index/"
 ```
 
 The trailing slash is required by Cargo's sparse registry URL format. Flywheel's generated
-`config.json` directs crate downloads back through `/proxy/cargo/crates`. Cargo documents
-this mirror pattern under
+`config.json` directs crate downloads back through `/proxy/cargo/crates` with
+`"auth-required": false`. Cargo documents this mirror pattern under
 [source replacement](https://doc.rust-lang.org/cargo/reference/source-replacement.html).
 
-For a protected channel, configure a Cargo credential provider to return the channel token
-for the Flywheel registry. Cargo sends that token as the complete `Authorization` header;
-Flywheel accepts this native Cargo form in addition to Bearer and Basic credentials. The
-same token is then sent for the sparse index and crate downloads because the generated
-configuration sets `auth-required`.
-
-For a custom channel, insert `/channels/{channel-id}` before `/proxy`. Package index and
-metadata rewrites retain that prefix. Protected channels require package-manager-specific
-credential configuration. Validate both index or metadata requests and rewritten
-downloads before enabling a protected package channel.
-
-Package misses use one upstream request per channel and package reference. After
+Package misses use one upstream request per package reference. After
 `proxy_revalidation_seconds`, Flywheel revalidates cached metadata. Redirects to unapproved
 origins return `403 Forbidden`. Upstream concurrency exhaustion returns `429 Too Many
 Requests` with `Retry-After: 1`.
 
 ## Go build cache with `cacheprog`
 
-`flywheel cacheprog` adapts Go's `GOCACHEPROG` protocol to the generic HTTP cache. Configure
-the Default Channel with:
+`flywheel cacheprog` adapts Go's `GOCACHEPROG` protocol to the generic HTTP cache:
 
 ```text
 GOCACHEPROG='flywheel cacheprog --url http://127.0.0.1:8080/build-cache/http/'
 ```
 
-For a protected channel, use its prefixed URL and token:
-
-```text
-GOCACHEPROG='flywheel cacheprog \
-  --url http://127.0.0.1:8080/channels/01J2Y8J4F6H8K90M1N2P3Q4R5S/build-cache/http/ \
-  --token flywheel_<secret>'
-```
-
 | Flag | Environment variable | Behavior |
 | --- | --- | --- |
 | `--url` | `FLYWHEEL_CACHEPROG_URL` | Generic HTTP build-cache base URL |
-| `--token` | `FLYWHEEL_CACHEPROG_TOKEN` | Protected channel credential |
 | `--cache-dir` | `FLYWHEEL_CACHEPROG_DIR` | Parent of the persistent `flywheel-cacheprog/` directory |
 | `--ephemeral-cache` | `FLYWHEEL_CACHEPROG_EPHEMERAL_CACHE` | Use a fresh local cache for this process and attempt to delete it on exit |
 | `--session` | `FLYWHEEL_SESSION` | Stable label for the prefetch manifest |
@@ -713,19 +549,18 @@ anything, it waits one second before trying again. Outside pressure, maintenance
 | Package body cannot reserve space | Upstream response streams to the client without caching |
 | Free-space observation fails | Readiness `503`; all new reservations refused |
 
-Channel expiry is a soft retention interval, not a guaranteed minimum lifetime. During
-normal maintenance, an eligible artifact read recently is requeued using the channel's
-current persisted expiry. Under pressure, maintenance treats the oldest queue heads as
-immediately eligible and may reclaim them before their deadline. References never pin
-bodies.
+`expiry_seconds` is a soft retention interval, not a guaranteed minimum lifetime. During
+normal maintenance, an eligible artifact read recently is requeued using the configured
+`expiry_seconds`. Under pressure, maintenance treats the oldest queue heads as immediately
+eligible and may reclaim them before their deadline. References never pin bodies.
 
-Patching `expiry_seconds` affects new publications and later requeues. Existing queue rows
-keep their current soft deadline until maintenance examines them; lowering expiry does not
-perform an immediate channel-wide reschedule.
+Changing `expiry_seconds` takes effect on restart for new publications and later requeues.
+Existing queue rows keep their current soft deadline until maintenance examines them;
+lowering expiry does not perform an immediate cache-wide reschedule.
 
 ## Metrics and alerts
 
-Replica metrics at `/metrics` are process-wide and have no channel label.
+Replica metrics at `/metrics` are process-wide.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
@@ -735,7 +570,6 @@ Replica metrics at `/metrics` are process-wide and have no channel label.
 | `flywheel_artifact_misses_total` | Counter | Artifact locations that missed |
 | `flywheel_bytes_read_total` | Counter | Full logical body size attributed to each hit, not wire bytes |
 | `flywheel_bytes_written_total` | Counter | Logical bytes fully staged, including a later failed commit |
-| `flywheel_authorization_denials_total` | Counter | Protected channel credential failures |
 | `flywheel_maintenance_reclaimed_total` | Counter | Artifacts reclaimed by maintenance |
 | `flywheel_maintenance_requeued_total` | Counter | Recently used artifacts given a new deadline |
 | `flywheel_build_cache_bypasses_total` | Counter | Build-cache writes accepted without storage under pressure |
@@ -760,7 +594,7 @@ Recommended alerts and dashboards:
 - Compare observed free space with both watermarks and emergency headroom.
 - Alert when reclamation rises without restoring free space, or pressure persists with no
   reclaimed artifacts.
-- Track hit rate, byte throughput, and authorization-denial rate.
+- Track hit rate and byte throughput.
 - Graph `flywheel_foreground_in_flight / flywheel_foreground_concurrency_limit` with
   `rate(flywheel_foreground_rejections_total[5m])`. A flat prefetch concurrency increase
   accompanied by foreground rejections identifies shard admission as the limit.
@@ -775,19 +609,14 @@ Recommended alerts and dashboards:
 
 Every startup performs these actions before listening:
 
-1. Open or initialize metadata format `flywheel-channel-cache-v1`.
-2. Create or validate the Default Channel.
-3. Finish ordinary channels recorded as `deleting`.
-4. Remove abandoned files below each channel's `tmp/` directory.
-5. Inspect up to `orphan_scan_limit` final files and delete those without metadata.
+1. Open or initialize metadata format `flywheel-cache-v1`.
+2. Remove abandoned files below `artifacts/tmp/`.
+3. Inspect up to `orphan_scan_limit` final files below `artifacts/sha256/` and delete those
+   without metadata.
 
 A metadata row whose body is absent remains until a read or eviction turns it into a miss
 and removes the stale row. Because orphan scanning is bounded, an unreferenced final file
 may survive a startup if it falls outside that scan.
-
-All top-level directories below `artifacts/` must be canonical uppercase channel IDs. An
-invalid directory encountered by the bounded scan prevents reconciliation and startup. Do
-not place operator files in the artifact tree.
 
 This build does not migrate older or alternate layouts. An incompatible store-format
 marker or record schema version fails startup. Initialize an empty data directory when a
@@ -862,12 +691,12 @@ particular:
 - place shard replicas across failure domains and set disruption budgets to match the
   available node count;
 - install the Prometheus Operator CRDs before enabling ServiceMonitors;
-- terminate TLS and restrict unauthenticated management and metrics routes at the edge.
+- terminate TLS and enforce access control at the edge; restrict `/metrics` and health
+  endpoints if deployment metadata must remain private.
 
-Treat `shards.config.defaultExpirySeconds` as immutable after any shard PVC is initialized.
-Flywheel preserves the Default Channel's persisted expiry on restart, so a later Helm value
-changes only newly created PVCs and can give joining shards a different retention policy.
-There is no scaled channel control plane that can patch every shard.
+Changing `shards.config.expirySeconds` takes effect on shard restart for new publications
+and future maintenance requeues; existing queue rows keep their current soft deadline until
+maintenance examines them.
 
 Ingress and service proxies must also permit the configured maximum upload size, long-lived
 streaming responses, and appropriate idle timeouts. Configure buffering and body limits in
@@ -892,8 +721,8 @@ and verify filesystem growth before raising capacity watermarks.
 
 ### Routing behavior
 
-`flywheel agent` discovers replicas from DNS SRV records and consistently hashes bare data
-requests to one owner:
+`flywheel agent` discovers replicas from DNS SRV records and consistently hashes requests
+to one owner:
 
 ```text
 RUST_LOG=info flywheel agent \
@@ -913,8 +742,6 @@ RUST_LOG=info flywheel agent \
 
 Operational constraints:
 
-- Only bare routes are supported, so all agent traffic uses the Default Channel.
-- `POST /channels` and every `/channels/...` path return `501 Not Implemented`.
 - The agent does not replicate data or replay a failed request against a new owner.
 - Build-cache reads fail open as `404` misses, and build-cache writes fail open as `200`
   bypasses when no owner can serve them.
@@ -953,7 +780,7 @@ flywheel_agent_ring_ejected
 The `prefetch` metrics describe forwarded cache requests carrying the telemetry-only
 `x-flywheel-request-purpose: prefetch` header: a hit is a `2xx`, a miss a `404`, and
 everything else — including degraded responses with no owner — is unavailable. The header
-never changes routing, admission, authorization, or responses.
+never changes routing, admission, or responses.
 
 Recommended dashboards and alerts for prefetch:
 
@@ -966,8 +793,6 @@ Recommended dashboards and alerts for prefetch:
 
 On a DNS lookup failure, the agent retains the last good membership and retries with
 jittered backoff. An authoritative empty SRV answer replaces the ring with an empty one.
-Custom channels must remain blocked at the deployment boundary until a shared channel
-control plane exists.
 
 ### Shared agent Deployment
 
@@ -990,8 +815,8 @@ corruption.
 
 A pod-local agent removes the extra Service hop and gives each build Pod its own connection
 pools and ring view. It is still only a router: the current agent does not contain an L1
-artifact cache or a channel credential. `flywheel cacheprog` keeps its verified local
-objects in the build container's configured cache directory.
+artifact cache. `flywheel cacheprog` keeps its verified local objects in the build
+container's configured cache directory.
 
 The pod-local agent is the required topology for `cacheprog` prefetch against replicated
 shards: the manifest GET and every prefetch download are ordinary cache requests the
@@ -1130,10 +955,9 @@ A `podSelector` alone selects sidecars in the Flywheel Kubernetes namespace. For
 in another namespace, combine a `namespaceSelector` with the `podSelector`. Egress policy
 must allow the sidecar to query cluster DNS and connect to shard port `8080`.
 
-Point every client in the Pod at `127.0.0.1:9080` and use only bare routes. The sidecar
-returns `501` for channel-prefixed requests just like the shared agent. Its readiness
-endpoint remains `200` with an empty ring, so inspect `/status` or
-`flywheel_agent_ring_members` when a deployment requires warm shards before starting work.
+Point every client in the Pod at `127.0.0.1:9080`. Its readiness endpoint remains `200`
+with an empty ring, so inspect `/status` or `flywheel_agent_ring_members` when a
+deployment requires warm shards before starting work.
 
 ## Troubleshooting
 
@@ -1144,8 +968,6 @@ Check the service's stdout log stream for the first initialization error. Common
 - the data directory is not writable;
 - another process holds the RocksDB directory;
 - the store-format marker or record version is incompatible;
-- the persisted Default Channel violates its open and active invariants;
-- a top-level artifact directory is not a canonical uppercase channel ID;
 - an upstream or allowed-origin URL is invalid;
 - a numeric configuration value fails validation.
 
@@ -1164,22 +986,3 @@ Generic build-cache, Bazel action-cache, and package publications are best effor
 also report success without storing under disk pressure. Check
 `flywheel_build_cache_bypasses_total`, free-space gauges, and maintenance activity. Raw and
 Bazel CAS writes use the durable contract and return an error instead of bypassing.
-
-### A protected channel returns `401`
-
-Verify the canonical channel ID and send the token as `Authorization: Bearer <token>` or as
-the HTTP Basic password. Cargo registry clients send the token itself as the
-`Authorization` value. Tokens cannot be recovered or changed. A wrong or missing token
-returns `401` with `WWW-Authenticate: Bearer realm="flywheel"`.
-
-### A channel returns `404` during deletion
-
-This is expected once `deleting` is persisted. Wait for `DELETE` to finish or restart the
-replica so startup can resume cleanup. The channel ID is not reusable after deletion.
-
-### Channel routes return `501`
-
-The request reached `flywheel agent`, which supports only bare Default Channel traffic.
-Send custom-channel traffic directly to a replica only when that deployment can preserve
-its channel ownership, or keep it disabled until a shared channel control plane is
-available.

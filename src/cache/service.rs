@@ -4,7 +4,6 @@ use crate::{
     cache::recent_use::RecentUse,
     cache::space::SpaceLedger,
     cache::stripes::Stripes,
-    channel::{ChannelGates, ChannelId, Lifecycle},
     clock::Clock,
     storage::{
         local::{ArtifactFiles, FilePublication, LocalError, StageOutcome, StagedArtifact},
@@ -15,20 +14,17 @@ use crate::{
 use bytes::Bytes;
 use futures_util::Stream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::OwnedRwLockReadGuard;
 
 pub struct CacheService {
     metadata: Arc<RocksMetadata>,
     files: Arc<ArtifactFiles>,
     max_upload_bytes: u64,
+    expiry_seconds: u64,
     space: Arc<SpaceLedger>,
     recent_use: RecentUse,
     stripes: Stripes,
     reclaim_byte_limit: u64,
     orphan_scan_limit: usize,
-    maintenance_cursor: AtomicUsize,
-    channel_gates: Arc<ChannelGates>,
     clock: Arc<dyn Clock>,
     metrics: Arc<Metrics>,
 }
@@ -37,8 +33,8 @@ pub(crate) struct CacheDependencies {
     pub metadata: Arc<RocksMetadata>,
     pub files: Arc<ArtifactFiles>,
     pub max_upload_bytes: u64,
+    pub expiry_seconds: u64,
     pub space: Arc<SpaceLedger>,
-    pub channel_gates: Arc<ChannelGates>,
     pub clock: Arc<dyn Clock>,
     pub metrics: Arc<Metrics>,
     pub bloom_bits: usize,
@@ -57,7 +53,6 @@ pub enum PublicationTarget {
 }
 
 pub struct PublishRequest<S> {
-    pub channel: ChannelId,
     pub target: PublicationTarget,
     pub content_type: Option<String>,
     pub stream: S,
@@ -98,13 +93,12 @@ impl CacheService {
             metadata: dependencies.metadata,
             files: dependencies.files,
             max_upload_bytes: dependencies.max_upload_bytes,
+            expiry_seconds: dependencies.expiry_seconds,
             space: dependencies.space,
             recent_use: RecentUse::new(dependencies.bloom_bits),
             stripes: Stripes::new(),
             reclaim_byte_limit: dependencies.reclaim_byte_limit,
             orphan_scan_limit: dependencies.orphan_scan_limit,
-            maintenance_cursor: AtomicUsize::new(0),
-            channel_gates: dependencies.channel_gates,
             clock: dependencies.clock,
             metrics: dependencies.metrics,
         }
@@ -134,7 +128,6 @@ impl CacheService {
         E: std::fmt::Display,
     {
         let PublishRequest {
-            channel,
             target,
             content_type,
             stream,
@@ -145,7 +138,6 @@ impl CacheService {
         let staged = match self
             .files
             .stage(
-                channel,
                 stream,
                 self.max_upload_bytes,
                 content_length,
@@ -179,7 +171,6 @@ impl CacheService {
         };
         let publication = self
             .commit_staged(
-                channel,
                 artifact,
                 staged,
                 Commit {
@@ -194,11 +185,10 @@ impl CacheService {
 
     pub async fn locate(
         &self,
-        channel: ChannelId,
         artifact: ArtifactId,
     ) -> Result<Option<LocatedArtifact>, CacheError> {
-        if let Some(located) = self.locate_local(channel, artifact).await? {
-            self.recent_use.mark(channel, artifact);
+        if let Some(located) = self.locate_local(artifact).await? {
+            self.recent_use.mark(artifact);
             self.metrics.hit(located.metadata.content_len);
             return Ok(Some(located));
         }
@@ -208,34 +198,23 @@ impl CacheService {
 
     pub async fn bind_reference(
         &self,
-        channel: ChannelId,
         reference: String,
         artifact: ArtifactId,
     ) -> Result<(), CacheError> {
-        self.bind_reference_with_validators(
-            channel,
-            reference,
-            artifact,
-            None,
-            None,
-            Durability::Durable,
-        )
-        .await
+        self.bind_reference_with_validators(reference, artifact, None, None, Durability::Durable)
+            .await
     }
 
     pub(crate) async fn bind_reference_with_validators(
         &self,
-        channel: ChannelId,
         reference: String,
         artifact: ArtifactId,
         etag: Option<String>,
         last_modified: Option<String>,
         durability: Durability,
     ) -> Result<(), CacheError> {
-        let (_gate, _) = self.channel_fence(channel).await?;
         self.metadata
             .bind_reference(
-                channel,
                 reference,
                 ReferenceRecord {
                     artifact,
@@ -251,19 +230,13 @@ impl CacheService {
 
     pub async fn resolve_reference(
         &self,
-        channel: ChannelId,
         reference: &str,
     ) -> Result<Option<ReferenceRecord>, CacheError> {
-        Ok(self.metadata.reference(channel, reference).await?)
+        Ok(self.metadata.reference(reference).await?)
     }
 
-    pub async fn delete_reference(
-        &self,
-        channel: ChannelId,
-        reference: &str,
-    ) -> Result<(), CacheError> {
-        let (_gate, _) = self.channel_fence(channel).await?;
-        self.metadata.delete_reference(channel, reference).await?;
+    pub async fn delete_reference(&self, reference: &str) -> Result<(), CacheError> {
+        self.metadata.delete_reference(reference).await?;
         Ok(())
     }
 
@@ -273,15 +246,15 @@ impl CacheService {
     /// missing) self-heals lazily on GET or eviction instead.
     pub async fn reconcile(&self) -> Result<(), CacheError> {
         self.files.remove_temporary_files().await?;
-        for (channel, artifact) in self.files.orphan_scan(self.orphan_scan_limit).await? {
-            if self.metadata.artifact(channel, artifact).await?.is_some() {
+        for artifact in self.files.orphan_scan(self.orphan_scan_limit).await? {
+            if self.metadata.artifact(artifact).await?.is_some() {
                 continue;
             }
-            let _stripe = self.stripes.artifact(channel, artifact).await;
+            let _stripe = self.stripes.artifact(artifact).await;
             // Re-check under the stripe so we never race a concurrent publication of the
             // same identity.
-            if self.metadata.artifact(channel, artifact).await?.is_none() {
-                self.files.remove(channel, artifact).await?;
+            if self.metadata.artifact(artifact).await?.is_none() {
+                self.files.remove(artifact).await?;
             }
         }
         Ok(())
@@ -303,81 +276,57 @@ impl CacheService {
     /// The space ledger's Normal/Reclaiming mode (low/high watermark hysteresis) drives
     /// the pass: in Normal only past-deadline artifacts are candidates and a recently
     /// used one is requeued instead of evicted; in Reclaiming the recency filter is
-    /// ignored and queue heads are evicted toward the high watermark. A single pass
-    /// spends one *global* candidate and byte budget across all channels (not one
-    /// budget each), so total work never scales with channel cardinality. The starting
-    /// channel rotates each pass so an early-exhausted budget does not starve the tail.
+    /// ignored and queue heads are evicted toward the high watermark.
     pub async fn run_maintenance_once(&self, limit: usize) -> Result<usize, CacheError> {
         self.space.refresh();
         self.metrics.record_space(self.space.snapshot());
         let mode = self.space.mode();
         let now = self.clock.now();
-        let mut channels = self.channels().await?;
-        if !channels.is_empty() {
-            let start = self.maintenance_cursor.fetch_add(1, Ordering::Relaxed) % channels.len();
-            channels.rotate_left(start);
-        }
-        let mut remaining_candidates = limit;
         let mut remaining_bytes = self.reclaim_byte_limit;
         let mut reclaimed = 0;
-        'channels: for channel in channels {
-            if remaining_candidates == 0 || remaining_bytes == 0 {
+        let candidates = self.metadata.reclaim_candidates(limit).await?;
+        for candidate in candidates {
+            if remaining_bytes == 0 {
                 break;
             }
-            let expiry_seconds = self.expiry_seconds(channel).await?;
-            let candidates = self
+            let due = candidate.eligible_at <= now;
+            if mode == Mode::Normal && !due {
+                // The queue is ordered by deadline; nothing beyond here is due.
+                break;
+            }
+            let _stripe = self.stripes.artifact(candidate.artifact).await;
+            if mode == Mode::Normal && self.recent_use.seen(candidate.artifact) {
+                // Recently used: extend the soft deadline instead of evicting.
+                let new_deadline = now.saturating_add(self.expiry_seconds);
+                self.metadata
+                    .requeue(candidate.artifact, candidate.eligible_at, new_deadline)
+                    .await?;
+                self.metrics.requeued();
+                continue;
+            }
+            // Unlink the body BEFORE deleting metadata, so a crash between the two
+            // leaves stale metadata — which the read path and the next pass both
+            // self-heal — instead of an invisible final-path orphan only the
+            // bounded startup scan could ever reclaim. The pre-read confirms the
+            // candidate row is not stale before anything is unlinked; under the
+            // stripe nothing can requeue or republish in between (`commit_staged`
+            // takes the same stripe), so `evict` then removes the row it just saw.
+            // Requeued or already gone: let `evict` drop the stale queue row.
+            if let Some(metadata) = self.metadata.artifact(candidate.artifact).await?
+                && metadata.eligible_at == candidate.eligible_at
+            {
+                self.files.remove(candidate.artifact).await?;
+            }
+            match self
                 .metadata
-                .reclaim_candidates(channel, remaining_candidates)
-                .await?;
-            for candidate in candidates {
-                if remaining_candidates == 0 || remaining_bytes == 0 {
-                    break 'channels;
+                .evict(candidate.artifact, candidate.eligible_at)
+                .await?
+            {
+                Evicted::Removed { stored_len } => {
+                    remaining_bytes = remaining_bytes.saturating_sub(stored_len);
+                    reclaimed += 1;
                 }
-                let due = candidate.eligible_at <= now;
-                if mode == Mode::Normal && !due {
-                    // The queue is ordered by deadline; nothing beyond here is due.
-                    break;
-                }
-                remaining_candidates -= 1;
-                let _stripe = self.stripes.artifact(channel, candidate.artifact).await;
-                if mode == Mode::Normal && self.recent_use.seen(channel, candidate.artifact) {
-                    // Recently used: extend the soft deadline instead of evicting.
-                    let new_deadline = now.saturating_add(expiry_seconds);
-                    self.metadata
-                        .requeue(
-                            channel,
-                            candidate.artifact,
-                            candidate.eligible_at,
-                            new_deadline,
-                        )
-                        .await?;
-                    self.metrics.requeued();
-                    continue;
-                }
-                // Unlink the body BEFORE deleting metadata, so a crash between the two
-                // leaves stale metadata — which the read path and the next pass both
-                // self-heal — instead of an invisible final-path orphan only the
-                // bounded startup scan could ever reclaim. The pre-read confirms the
-                // candidate row is not stale before anything is unlinked; under the
-                // stripe nothing can requeue or republish in between (`commit_staged`
-                // takes the same stripe), so `evict` then removes the row it just saw.
-                // Requeued or already gone: let `evict` drop the stale queue row.
-                if let Some(metadata) = self.metadata.artifact(channel, candidate.artifact).await?
-                    && metadata.eligible_at == candidate.eligible_at
-                {
-                    self.files.remove(channel, candidate.artifact).await?;
-                }
-                match self
-                    .metadata
-                    .evict(channel, candidate.artifact, candidate.eligible_at)
-                    .await?
-                {
-                    Evicted::Removed { stored_len } => {
-                        remaining_bytes = remaining_bytes.saturating_sub(stored_len);
-                        reclaimed += 1;
-                    }
-                    Evicted::Stale => {}
-                }
+                Evicted::Stale => {}
             }
         }
         self.metrics.reclaimed(reclaimed as u64);
@@ -398,22 +347,21 @@ impl CacheService {
 
     async fn locate_local(
         &self,
-        channel: ChannelId,
         artifact: ArtifactId,
     ) -> Result<Option<LocatedArtifact>, CacheError> {
-        let Some(metadata) = self.metadata.artifact(channel, artifact).await? else {
+        let Some(metadata) = self.metadata.artifact(artifact).await? else {
             return Ok(None);
         };
         // Open the published file directly rather than stat-ing first: a cache hit is
         // the hottest path, and the open both proves existence and yields the handle the
         // response streams, so we spend one filesystem syscall instead of two. A missing
         // file self-heals the stale metadata row exactly as the previous `exists` check did.
-        let path = self.files.path(channel, artifact);
+        let path = self.files.path(artifact);
         let file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _stripe = self.stripes.artifact(channel, artifact).await;
-                self.metadata.remove_artifact(channel, artifact).await?;
+                let _stripe = self.stripes.artifact(artifact).await;
+                self.metadata.remove_artifact(artifact).await?;
                 return Ok(None);
             }
             Err(error) => return Err(LocalError::Io(error).into()),
@@ -423,30 +371,19 @@ impl CacheService {
 
     async fn commit_staged(
         &self,
-        channel: ChannelId,
         artifact: ArtifactId,
         staged: StagedArtifact,
         commit: Commit,
     ) -> Result<Publication, CacheError> {
-        // Fence the final mutation against channel deletion: acquire the shared channel
-        // gate and recheck `active` so a body staged before deletion cannot be published
-        // back into a  channel whose ranges are being (or have been) removed.
-        let (_gate, expiry_seconds) = match self.channel_fence(channel).await {
-            Ok(fence) => fence,
-            Err(error) => {
-                staged.discard().await;
-                return Err(error);
-            }
-        };
         let len = staged.len;
         let stored_len = staged.stored_len;
         let encoding = staged.encoding;
         // Staging and hashing are already complete; take the transition stripe only for
         // the final rename-and-commit so a slow publish blocks only this one identity.
-        let _stripe = self.stripes.artifact(channel, artifact).await;
+        let _stripe = self.stripes.artifact(artifact).await;
         let file_publication = self
             .files
-            .publish(channel, artifact, staged, commit.durability)
+            .publish(artifact, staged, commit.durability)
             .await?;
         let (reservation, committed_len) = match file_publication {
             FilePublication::Created(reservation) => (reservation, stored_len),
@@ -456,13 +393,12 @@ impl CacheService {
         let created = match self
             .metadata
             .commit_publication(
-                channel,
                 artifact,
                 ArtifactMetadata {
                     content_len: len,
                     content_type: commit.content_type,
                     created_at: now,
-                    eligible_at: now.saturating_add(expiry_seconds),
+                    eligible_at: now.saturating_add(self.expiry_seconds),
                     stored_len,
                     encoding,
                 },
@@ -487,44 +423,6 @@ impl CacheService {
         };
         Ok(Publication { artifact, outcome })
     }
-
-    async fn expiry_seconds(&self, channel: ChannelId) -> Result<u64, CacheError> {
-        self.metadata
-            .channel(channel)
-            .await?
-            .filter(|record| record.state == Lifecycle::Active)
-            .map(|record| record.expiry_seconds)
-            .ok_or(CacheError::MissingChannel)
-    }
-
-    async fn channels(&self) -> Result<Vec<ChannelId>, CacheError> {
-        Ok(self
-            .metadata
-            .channels()
-            .await?
-            .into_iter()
-            .filter(|record| record.state == Lifecycle::Active)
-            .map(|record| record.id)
-            .collect())
-    }
-
-    /// Acquires the shared channel lifecycle gate (read side) and rechecks that the
-    /// channel is still active, returning the guard to hold across a final mutation
-    /// along with the expiry carried by the very record the recheck just read.
-    /// A deletion takes the write side, so holding this read guard blocks deletion from
-    /// wiping the channel mid-commit, and the active recheck rejects a mutation into a
-    /// channel whose deletion has already begun to tear it down.
-    async fn channel_fence(
-        &self,
-        channel: ChannelId,
-    ) -> Result<(OwnedRwLockReadGuard<()>, u64), CacheError> {
-        let guard = self.channel_gates.gate(channel).read_owned().await;
-        match self.metadata.channel(channel).await? {
-            Some(record) if record.state == Lifecycle::Active => Ok((guard, record.expiry_seconds)),
-            Some(_) => Err(CacheError::ChannelDeleting),
-            None => Err(CacheError::MissingChannel),
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -533,10 +431,6 @@ pub enum CacheError {
     Local(#[from] LocalError),
     #[error(transparent)]
     Metadata(#[from] MetadataError),
-    #[error("channel does not exist")]
-    MissingChannel,
-    #[error("channel is being deleted")]
-    ChannelDeleting,
     #[error("free-space observation is unavailable")]
     SpaceUnavailable,
 }

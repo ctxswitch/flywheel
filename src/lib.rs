@@ -2,7 +2,6 @@ pub mod agent;
 pub mod artifact;
 pub mod cache;
 pub mod cacheprog;
-pub mod channel;
 pub mod cli;
 pub mod clock;
 pub mod config;
@@ -16,7 +15,6 @@ pub mod transport;
 use cache::{
     CacheDependencies, CacheService, FreeSpace, SpaceLedger, SpacePolicy, StatvfsFreeSpace,
 };
-use channel::{ChannelGates, ChannelService};
 use clock::{Clock, SystemClock};
 use config::Config;
 use proxy::ProxyService;
@@ -27,6 +25,7 @@ use transport::http::{AppState, router};
 
 pub struct Flywheel {
     state: Arc<AppState>,
+    reclaim_candidate_limit: usize,
 }
 
 impl Flywheel {
@@ -60,17 +59,6 @@ impl Flywheel {
             )
             .await?,
         );
-        let channel_gates = Arc::new(ChannelGates::default());
-        let channels = Arc::new(ChannelService::new(
-            Arc::clone(&metadata),
-            Arc::clone(&files),
-            Arc::clone(&channel_gates),
-            Arc::clone(&clock),
-        ));
-        channels
-            .ensure_default(config.default_expiry_seconds)
-            .await?;
-        channels.resume_deletions().await?;
         let metrics = Arc::new(Metrics::new(config.foreground_concurrency)?);
         let space = Arc::new(SpaceLedger::new(
             free_space,
@@ -81,11 +69,11 @@ impl Flywheel {
             },
         ));
         let cache = Arc::new(CacheService::new(CacheDependencies {
-            metadata: metadata.clone(),
-            files: Arc::clone(&files),
+            metadata,
+            files,
             max_upload_bytes: config.max_upload_bytes,
+            expiry_seconds: config.expiry_seconds,
             space,
-            channel_gates: Arc::clone(&channel_gates),
             clock: Arc::clone(&clock),
             metrics: Arc::clone(&metrics),
             bloom_bits: config.bloom_bits,
@@ -101,13 +89,12 @@ impl Flywheel {
         let foreground = Arc::new(tokio::sync::Semaphore::new(config.foreground_concurrency));
         Ok(Self {
             state: Arc::new(AppState {
-                config,
                 cache,
-                channels,
                 proxy,
                 metrics,
                 foreground,
             }),
+            reclaim_candidate_limit: config.reclaim_candidate_limit,
         })
     }
 
@@ -119,7 +106,7 @@ impl Flywheel {
         let reclaimed = self
             .state
             .cache
-            .run_maintenance_once(self.state.config.reclaim_candidate_limit)
+            .run_maintenance_once(self.reclaim_candidate_limit)
             .await?;
         self.state.cache.rotate_recency();
         Ok(reclaimed)

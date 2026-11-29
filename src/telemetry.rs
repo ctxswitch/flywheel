@@ -35,7 +35,6 @@ pub struct Metrics {
     misses: IntCounter,
     bytes_read: IntCounter,
     bytes_written: IntCounter,
-    authorization_denials: IntCounter,
     maintenance_reclaimed: IntCounter,
     maintenance_requeued: IntCounter,
     build_cache_bypasses: IntCounter,
@@ -90,11 +89,6 @@ impl Metrics {
             &registry,
             "flywheel_bytes_written_total",
             "Logical artifact bytes fully staged.",
-        )?;
-        let authorization_denials = int_counter(
-            &registry,
-            "flywheel_authorization_denials_total",
-            "Protected channel authorization denials.",
         )?;
         let maintenance_reclaimed = int_counter(
             &registry,
@@ -189,7 +183,6 @@ impl Metrics {
             misses,
             bytes_read,
             bytes_written,
-            authorization_denials,
             maintenance_reclaimed,
             maintenance_requeued,
             build_cache_bypasses,
@@ -235,10 +228,6 @@ impl Metrics {
 
     pub(crate) fn written(&self, bytes: u64) {
         self.bytes_written.inc_by(bytes);
-    }
-
-    pub(crate) fn authorization_denial(&self) {
-        self.authorization_denials.inc();
     }
 
     pub(crate) fn reclaimed(&self, count: u64) {

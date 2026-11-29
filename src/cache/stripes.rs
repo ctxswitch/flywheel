@@ -1,4 +1,4 @@
-use crate::{artifact::ArtifactId, channel::ChannelId};
+use crate::artifact::ArtifactId;
 use std::hash::{Hash, Hasher};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, MutexGuard};
 const STRIPES: usize = 512;
 
 /// A fixed array of asynchronous mutexes that serializes only the final metadata and
-/// file transition for one `( channel, digest)`. Staging, hashing, reads, and physical
+/// file transition for one artifact digest. Staging, hashing, reads, and physical
 /// unlink all run outside these locks.
 pub(crate) struct Stripes {
     artifacts: Box<[Mutex<()>]>,
@@ -20,13 +20,8 @@ impl Stripes {
         }
     }
 
-    pub(crate) async fn artifact(
-        &self,
-        channel: ChannelId,
-        artifact: ArtifactId,
-    ) -> MutexGuard<'_, ()> {
+    pub(crate) async fn artifact(&self, artifact: ArtifactId) -> MutexGuard<'_, ()> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        channel.hash(&mut hasher);
         artifact.digest().as_bytes().hash(&mut hasher);
         self.artifacts[(hasher.finish() as usize) % self.artifacts.len()]
             .lock()

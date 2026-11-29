@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub data_dir: PathBuf,
     pub max_upload_bytes: u64,
-    pub default_expiry_seconds: u64,
+    pub expiry_seconds: u64,
     pub go_upstream: String,
     pub python_upstream: String,
     pub npm_upstream: String,
@@ -37,7 +37,7 @@ impl Config {
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
             max_upload_bytes: 10 * 1024 * 1024 * 1024,
-            default_expiry_seconds: 7 * 24 * 60 * 60,
+            expiry_seconds: 7 * 24 * 60 * 60,
             go_upstream: "https://proxy.golang.org/".to_owned(),
             python_upstream: "https://pypi.org/simple/".to_owned(),
             npm_upstream: "https://registry.npmjs.org/".to_owned(),
@@ -64,10 +64,7 @@ impl Config {
             self.max_upload_bytes > 0,
             "max upload bytes must be positive"
         );
-        anyhow::ensure!(
-            self.default_expiry_seconds > 0,
-            "default expiry seconds must be positive"
-        );
+        anyhow::ensure!(self.expiry_seconds > 0, "expiry seconds must be positive");
         anyhow::ensure!(
             self.proxy_concurrency > 0,
             "proxy concurrency must be positive"

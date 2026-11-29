@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 #[tokio::test]
 async fn last_paired_request_removes_the_flight_entry() {
     let requests = DashMap::new();
-    let key = "00000000000000000000000000:proxy:test".to_owned();
+    let key = "proxy:test".to_owned();
     requests.insert(key.clone(), Arc::new(Mutex::new(())));
 
     let lock = Arc::clone(requests.get(&key).unwrap().value());
@@ -26,7 +26,7 @@ async fn last_paired_request_removes_the_flight_entry() {
 #[tokio::test]
 async fn flight_entry_stays_while_another_paired_waiter_exists() {
     let requests = DashMap::new();
-    let key = "00000000000000000000000000:proxy:test".to_owned();
+    let key = "proxy:test".to_owned();
     requests.insert(key.clone(), Arc::new(Mutex::new(())));
 
     let first_lock = Arc::clone(requests.get(&key).unwrap().value());

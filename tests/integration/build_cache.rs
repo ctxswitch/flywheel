@@ -7,7 +7,7 @@ use flywheel::{
     Flywheel, cacheprog::run_with_io, cli::CacheprogArgs, config::Config, manifest::manifest_key,
 };
 use futures_util::stream;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::{
     convert::Infallible,
@@ -124,11 +124,7 @@ async fn concurrent_http_cache_put_commits_independently_before_the_leader() {
 
 fn stored_artifact_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
-    let mut pending = vec![
-        root.join("artifacts")
-            .join("00000000000000000000000000")
-            .join("sha256"),
-    ];
+    let mut pending = vec![root.join("artifacts").join("sha256")];
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
@@ -396,7 +392,6 @@ async fn warm_build_costs_one_manifest_get_plus_one_get_per_distinct_output() {
     let session = "e2e integration/widget linux/amd64";
     let args = |cache_dir: &std::path::Path| CacheprogArgs {
         url: format!("http://{address}/build-cache/http/"),
-        token: None,
         cache_dir: Some(cache_dir.into()),
         ephemeral_cache: false,
         session: Some(session.into()),
@@ -627,50 +622,6 @@ async fn bazel_cas_validates_hash_while_action_cache_remains_opaque() {
             app.clone(),
             Request::put(format!("/build-cache/bazel/ac/{}", "0".repeat(64)))
                 .body(Body::from("opaque action result"))
-                .unwrap()
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-}
-
-#[tokio::test]
-async fn protected_channel_auth_applies_to_build_cache_routes() {
-    let directory = TempDir::new().unwrap();
-    let app = Flywheel::open(Config::new(directory.path()))
-        .await
-        .unwrap()
-        .router();
-    let registered = call(
-        app.clone(),
-        Request::post("/channels")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"access_control":true}).to_string()))
-            .unwrap(),
-    )
-    .await;
-    let registered: Value =
-        serde_json::from_slice(&to_bytes(registered.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
-    let channel = registered["channel"].as_str().unwrap();
-    let token = registered["token"].as_str().unwrap();
-    let path = format!("/channels/{channel}/build-cache/http/key");
-    assert_eq!(
-        call(
-            app.clone(),
-            Request::get(&path).body(Body::empty()).unwrap()
-        )
-        .await
-        .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app,
-            Request::put(&path)
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::from("value"))
                 .unwrap()
         )
         .await

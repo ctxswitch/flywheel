@@ -1,7 +1,6 @@
 use super::{ArtifactFiles, FilePublication, StageOutcome};
 use crate::{
     artifact::{ArtifactId, Digest, StoredEncoding},
-    channel::ChannelId,
     storage::{local::Reserver, metadata::Durability},
 };
 use bytes::Bytes;
@@ -104,7 +103,7 @@ fn artifact(body: &[u8]) -> ArtifactId {
 }
 
 fn temporary_file_count(root: &std::path::Path) -> usize {
-    std::fs::read_dir(root.join("00000000000000000000000000/tmp"))
+    std::fs::read_dir(root.join("tmp"))
         .map(|entries| entries.filter_map(Result::ok).count())
         .unwrap_or(0)
 }
@@ -116,7 +115,6 @@ async fn ordinary_staging_failure_awaits_cleanup_and_reuses_capacity() {
     let accounting = Arc::new(Accounting::new(4));
     let failed = files
         .stage(
-            ChannelId::DEFAULT,
             body([Ok(b"ab".as_slice()), Err("broken stream")]),
             8,
             None,
@@ -132,7 +130,6 @@ async fn ordinary_staging_failure_awaits_cleanup_and_reuses_capacity() {
 
     let retry = files
         .stage(
-            ChannelId::DEFAULT,
             body([Ok(b"data".as_slice())]),
             4,
             None,
@@ -158,7 +155,6 @@ async fn cancelling_staging_schedules_cleanup_and_reuses_capacity() {
         async move {
             files
                 .stage(
-                    ChannelId::DEFAULT,
                     Box::pin(stream::once(async move {
                         body_polled.notify_one();
                         std::future::pending::<Result<Bytes, &'static str>>().await
@@ -188,7 +184,6 @@ async fn cancelling_staging_schedules_cleanup_and_reuses_capacity() {
 
     let retry = files
         .stage(
-            ChannelId::DEFAULT,
             body([Ok(b"data".as_slice())]),
             4,
             None,
@@ -211,7 +206,6 @@ async fn dropping_a_zero_length_stage_removes_its_temporary_file() {
     let accounting = Arc::new(Accounting::new(4));
     let outcome = files
         .stage(
-            ChannelId::DEFAULT,
             body([]),
             4,
             Some(0),
@@ -246,7 +240,6 @@ async fn failed_deletion_conservatively_commits_capacity() {
     let accounting = Arc::new(Accounting::new(4));
     let StageOutcome::Ready(staged) = files
         .stage(
-            ChannelId::DEFAULT,
             body([Ok(b"data".as_slice())]),
             4,
             None,
@@ -259,19 +252,14 @@ async fn failed_deletion_conservatively_commits_capacity() {
     else {
         panic!("staging should fit");
     };
-    let temporary = directory.path().join("00000000000000000000000000/tmp");
+    let temporary = directory.path().join("tmp");
     tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o500))
         .await
         .unwrap();
 
     let wrong_artifact = artifact(b"different");
     let failed = files
-        .publish(
-            ChannelId::DEFAULT,
-            wrong_artifact,
-            staged,
-            Durability::BestEffort,
-        )
+        .publish(wrong_artifact, staged, Durability::BestEffort)
         .await;
 
     tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700))
@@ -290,7 +278,6 @@ async fn dropping_a_published_reservation_commits_its_stored_size() {
     let accounting = Arc::new(Accounting::new(4));
     let StageOutcome::Ready(staged) = files
         .stage(
-            ChannelId::DEFAULT,
             body([Ok(b"data".as_slice())]),
             4,
             None,
@@ -304,12 +291,7 @@ async fn dropping_a_published_reservation_commits_its_stored_size() {
         panic!("staging should fit");
     };
     let publication = files
-        .publish(
-            ChannelId::DEFAULT,
-            artifact(b"data"),
-            staged,
-            Durability::BestEffort,
-        )
+        .publish(artifact(b"data"), staged, Durability::BestEffort)
         .await
         .unwrap();
     let FilePublication::Created(reservation) = publication else {
@@ -329,7 +311,6 @@ async fn unknown_length_uploads_reserve_every_extent() {
     let accounting = Arc::new(Accounting::new(12));
     let outcome = files
         .stage(
-            ChannelId::DEFAULT,
             body([
                 Ok(b"abc".as_slice()),
                 Ok(b"defg".as_slice()),
@@ -361,7 +342,6 @@ async fn zstd_expansion_extends_the_stored_size_reservation() {
     let accounting = Arc::new(Accounting::new(128));
     let outcome = files
         .stage(
-            ChannelId::DEFAULT,
             body([Ok(b"x".as_slice())]),
             1,
             Some(1),
@@ -392,7 +372,6 @@ async fn duplicate_publication_releases_the_second_reservation() {
     for expected_created in [true, false] {
         let StageOutcome::Ready(staged) = files
             .stage(
-                ChannelId::DEFAULT,
                 body([Ok(b"data".as_slice())]),
                 4,
                 None,
@@ -406,7 +385,7 @@ async fn duplicate_publication_releases_the_second_reservation() {
             panic!("staging should fit");
         };
         let publication = files
-            .publish(ChannelId::DEFAULT, artifact, staged, Durability::BestEffort)
+            .publish(artifact, staged, Durability::BestEffort)
             .await
             .unwrap();
         match publication {
@@ -429,7 +408,6 @@ fn dropping_a_temporary_reservation_without_a_runtime_commits_capacity() {
         let files = ArtifactFiles::open(directory.path(), 4).await.unwrap();
         let outcome = files
             .stage(
-                ChannelId::DEFAULT,
                 stream::iter([Ok::<_, &'static str>(Bytes::from_static(b"data"))]),
                 4,
                 None,

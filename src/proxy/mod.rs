@@ -7,7 +7,6 @@ use crate::{
         Admission, CacheError, CacheService, Durability, PublicationTarget, PublishRequest,
         StoredEncoding,
     },
-    channel::ChannelId,
     clock::Clock,
     config::Config,
     storage::metadata::ReferenceRecord,
@@ -52,40 +51,22 @@ pub enum Protocol {
 #[derive(Clone, Debug)]
 pub enum Transform {
     None,
-    PythonHtml {
-        route_prefix: String,
-        is_project_page: bool,
-    },
-    PythonJson {
-        route_prefix: String,
-        is_project_page: bool,
-    },
-    NpmMetadata {
-        route_prefix: String,
-        abbreviated: bool,
-    },
+    PythonHtml { is_project_page: bool },
+    PythonJson { is_project_page: bool },
+    NpmMetadata { abbreviated: bool },
 }
 
 impl Transform {
-    pub fn python_simple(route_prefix: String, path: &str, accept: Option<&str>) -> Option<Self> {
+    pub fn python_simple(path: &str, accept: Option<&str>) -> Option<Self> {
         let is_project_page = !path.trim_matches('/').is_empty();
         match negotiate_python(accept)? {
-            PythonRepresentation::Html => Some(Self::PythonHtml {
-                route_prefix,
-                is_project_page,
-            }),
-            PythonRepresentation::Json => Some(Self::PythonJson {
-                route_prefix,
-                is_project_page,
-            }),
+            PythonRepresentation::Html => Some(Self::PythonHtml { is_project_page }),
+            PythonRepresentation::Json => Some(Self::PythonJson { is_project_page }),
         }
     }
 
-    pub fn npm_metadata(route_prefix: String, accept: Option<&str>) -> Option<Self> {
-        negotiate_npm(accept).map(|abbreviated| Self::NpmMetadata {
-            route_prefix,
-            abbreviated,
-        })
+    pub fn npm_metadata(accept: Option<&str>) -> Option<Self> {
+        negotiate_npm(accept).map(|abbreviated| Self::NpmMetadata { abbreviated })
     }
 
     fn upstream_accept(&self) -> Option<&'static str> {
@@ -395,20 +376,18 @@ impl ProxyService {
 
     pub async fn fetch(
         &self,
-        channel: ChannelId,
         protocol: Protocol,
         path: &str,
         transform: Transform,
     ) -> Result<ProxyOutcome, ProxyError> {
         let url = self.url(protocol, path)?;
-        self.fetch_url(channel, protocol, url, transform).await
+        self.fetch_url(protocol, url, transform).await
     }
 
     /// Fetches a base64url-encoded upstream URL, optionally with `suffix` appended to
     /// its path — how PyPI's `.metadata` and `.asc` sidecars are addressed.
     pub async fn fetch_encoded_url(
         &self,
-        channel: ChannelId,
         protocol: Protocol,
         encoded: &str,
         suffix: &str,
@@ -429,27 +408,25 @@ impl ProxyService {
             url.set_path(&path);
         }
         self.check_origin(protocol, &url)?;
-        self.fetch_url(channel, protocol, url, Transform::None)
-            .await
+        self.fetch_url(protocol, url, Transform::None).await
     }
 
     async fn fetch_url(
         &self,
-        channel: ChannelId,
         protocol: Protocol,
         url: Url,
         transform: Transform,
     ) -> Result<ProxyOutcome, ProxyError> {
         let reference = proxy_reference(protocol, &url, transform.cache_variant());
-        let cached = self.cache.resolve_reference(channel, &reference).await?;
+        let cached = self.cache.resolve_reference(&reference).await?;
         if let Some(outcome) = self
-            .fresh_outcome(channel, cached.as_ref(), &url, &transform)
+            .fresh_outcome(cached.as_ref(), &url, &transform)
             .await?
         {
             return Ok(outcome);
         }
 
-        let key = format!("{channel}:{reference}");
+        let key = reference.clone();
         let lock = Arc::clone(
             self.requests
                 .entry(key.clone())
@@ -463,9 +440,9 @@ impl ProxyService {
         let _coalesced = lock.lock().await;
         // Re-read behind the coalescing lock: whichever request held it may already have
         // refreshed this reference.
-        let current = self.cache.resolve_reference(channel, &reference).await?;
+        let current = self.cache.resolve_reference(&reference).await?;
         if let Some(outcome) = self
-            .fresh_outcome(channel, current.as_ref(), &url, &transform)
+            .fresh_outcome(current.as_ref(), &url, &transform)
             .await?
         {
             return Ok(outcome);
@@ -480,9 +457,7 @@ impl ProxyService {
             .send_validated(protocol, url.clone(), &current, transform.upstream_accept())
             .await?;
         if response.status() == StatusCode::NOT_MODIFIED {
-            return self
-                .revalidated(channel, reference, current, &url, &transform)
-                .await;
+            return self.revalidated(reference, current, &url, &transform).await;
         }
 
         let status = response.status();
@@ -512,7 +487,6 @@ impl ProxyService {
                 match self
                     .cache
                     .publish_or_reject(PublishRequest {
-                        channel,
                         target: PublicationTarget::ContentAddressed { reference: None },
                         content_type,
                         stream: response.bytes_stream(),
@@ -525,7 +499,6 @@ impl ProxyService {
                     Admission::Published(publication) => {
                         self.cache
                             .bind_reference_with_validators(
-                                channel,
                                 reference,
                                 publication.artifact,
                                 etag,
@@ -553,17 +526,14 @@ impl ProxyService {
             | Transform::NpmMetadata { .. }) => {
                 let raw = response.bytes().await?;
                 let rewritten = self.rewrite_metadata(&url, &transform, &raw)?;
-                self.serve_metadata(
-                    channel,
-                    MetadataPublication {
-                        reference,
-                        content_type,
-                        etag,
-                        last_modified,
-                        raw,
-                        rewritten,
-                    },
-                )
+                self.serve_metadata(MetadataPublication {
+                    reference,
+                    content_type,
+                    etag,
+                    last_modified,
+                    raw,
+                    rewritten,
+                })
                 .await
             }
         }
@@ -573,7 +543,6 @@ impl ProxyService {
     /// its body is still on disk. `None` means the upstream has to be consulted.
     async fn fresh_outcome(
         &self,
-        channel: ChannelId,
         record: Option<&ReferenceRecord>,
         upstream: &Url,
         transform: &Transform,
@@ -583,7 +552,7 @@ impl ProxyService {
         else {
             return Ok(None);
         };
-        self.cached_outcome(channel, record.artifact, upstream, transform)
+        self.cached_outcome(record.artifact, upstream, transform)
             .await
     }
 
@@ -592,7 +561,6 @@ impl ProxyService {
     /// reclaimed, leaves nothing to answer with.
     async fn revalidated(
         &self,
-        channel: ChannelId,
         reference: String,
         current: Option<ReferenceRecord>,
         upstream: &Url,
@@ -603,7 +571,6 @@ impl ProxyService {
         })?;
         self.cache
             .bind_reference_with_validators(
-                channel,
                 reference,
                 record.artifact,
                 record.etag,
@@ -611,7 +578,7 @@ impl ProxyService {
                 Durability::BestEffort,
             )
             .await?;
-        self.cached_outcome(channel, record.artifact, upstream, transform)
+        self.cached_outcome(record.artifact, upstream, transform)
             .await?
             .ok_or_else(|| {
                 ProxyError::Unavailable(
@@ -622,7 +589,6 @@ impl ProxyService {
 
     async fn cached_outcome(
         &self,
-        channel: ChannelId,
         artifact: ArtifactId,
         upstream: &Url,
         transform: &Transform,
@@ -630,7 +596,7 @@ impl ProxyService {
         if matches!(transform, Transform::None) {
             return Ok(Some(ProxyOutcome::Artifact(artifact)));
         }
-        let Some(mut located) = self.cache.locate(channel, artifact).await? else {
+        let Some(mut located) = self.cache.locate(artifact).await? else {
             return Ok(None);
         };
         if located.metadata.encoding != StoredEncoding::Identity {
@@ -659,17 +625,13 @@ impl ProxyService {
     ) -> Result<Bytes, ProxyError> {
         match transform {
             Transform::None => Ok(Bytes::copy_from_slice(bytes)),
-            Transform::PythonHtml {
-                route_prefix,
-                is_project_page,
-            } => self.rewrite_python(upstream, route_prefix, *is_project_page, bytes),
-            Transform::PythonJson {
-                route_prefix,
-                is_project_page,
-            } => self.rewrite_python_json(upstream, route_prefix, *is_project_page, bytes),
-            Transform::NpmMetadata { route_prefix, .. } => {
-                rewrite_npm(upstream, route_prefix, bytes, &self.allowed.npm)
+            Transform::PythonHtml { is_project_page } => {
+                self.rewrite_python(upstream, *is_project_page, bytes)
             }
+            Transform::PythonJson { is_project_page } => {
+                self.rewrite_python_json(upstream, *is_project_page, bytes)
+            }
+            Transform::NpmMetadata { .. } => rewrite_npm(upstream, bytes, &self.allowed.npm),
         }
     }
 
@@ -739,7 +701,6 @@ impl ProxyService {
 
     async fn serve_metadata(
         &self,
-        channel: ChannelId,
         publication: MetadataPublication,
     ) -> Result<ProxyOutcome, ProxyError> {
         let MetadataPublication {
@@ -755,7 +716,6 @@ impl ProxyService {
         match self
             .cache
             .publish(PublishRequest {
-                channel,
                 target: PublicationTarget::ContentAddressed { reference: None },
                 content_type: content_type.clone(),
                 stream: body,
@@ -768,7 +728,6 @@ impl ProxyService {
             Ok(publication) => {
                 self.cache
                     .bind_reference_with_validators(
-                        channel,
                         reference,
                         publication.artifact,
                         etag,
@@ -795,7 +754,6 @@ impl ProxyService {
     fn rewrite_python(
         &self,
         upstream: &Url,
-        route_prefix: &str,
         is_project_page: bool,
         bytes: &[u8],
     ) -> Result<Bytes, ProxyError> {
@@ -810,14 +768,14 @@ impl ProxyService {
                     let routed = if is_project_page {
                         self.check_origin(Protocol::Python, &url)
                             .ok()
-                            .map(|()| routed_download_url(route_prefix, "/proxy/python/files", url))
+                            .map(|()| routed_download_url("/proxy/python/files", url))
                     } else {
                         upstream
                             .make_relative(&url)
                             .filter(|relative| !relative.starts_with("../"))
                             .map(|relative| {
                                 format!(
-                                    "{route_prefix}/proxy/python/simple/{}",
+                                    "/proxy/python/simple/{}",
                                     relative.trim_start_matches("./")
                                 )
                             })
@@ -831,7 +789,7 @@ impl ProxyService {
                     && let Ok(url) = upstream.join(&decode_html_entities(&provenance))
                     && self.check_origin(Protocol::Python, &url).is_ok()
                 {
-                    let routed = routed_download_url(route_prefix, "/proxy/python/files", url);
+                    let routed = routed_download_url("/proxy/python/files", url);
                     element.set_attribute("data-provenance", &routed)?;
                 }
                 Ok(())
@@ -845,7 +803,6 @@ impl ProxyService {
     fn rewrite_python_json(
         &self,
         upstream: &Url,
-        route_prefix: &str,
         is_project_page: bool,
         bytes: &[u8],
     ) -> Result<Bytes, ProxyError> {
@@ -864,11 +821,7 @@ impl ProxyService {
                     else {
                         continue;
                     };
-                    file[field] = Value::String(routed_download_url(
-                        route_prefix,
-                        "/proxy/python/files",
-                        url,
-                    ));
+                    file[field] = Value::String(routed_download_url("/proxy/python/files", url));
                 }
             }
         }
@@ -894,24 +847,18 @@ fn is_redirect(status: StatusCode) -> bool {
 
 fn rewrite_npm(
     upstream: &Url,
-    route_prefix: &str,
     bytes: &[u8],
     allowed: &HashSet<Origin>,
 ) -> Result<Bytes, ProxyError> {
     let mut metadata: Value = serde_json::from_slice(bytes)
         .map_err(|error| ProxyError::Malformed(format!("invalid npm metadata: {error}")))?;
-    rewrite_tarballs(&mut metadata, upstream, route_prefix, allowed);
+    rewrite_tarballs(&mut metadata, upstream, allowed);
     serde_json::to_vec(&metadata)
         .map(Bytes::from)
         .map_err(|error| ProxyError::Malformed(error.to_string()))
 }
 
-fn rewrite_tarballs(
-    value: &mut Value,
-    upstream: &Url,
-    route_prefix: &str,
-    allowed: &HashSet<Origin>,
-) {
+fn rewrite_tarballs(value: &mut Value, upstream: &Url, allowed: &HashSet<Origin>) {
     match value {
         Value::Object(fields) => {
             for (name, value) in fields {
@@ -924,26 +871,25 @@ fn rewrite_tarballs(
                         .filter(|candidate| allowed.contains(&candidate.origin()))
                     {
                         let encoded = URL_SAFE_NO_PAD.encode(candidate.as_str());
-                        *value =
-                            Value::String(format!("{route_prefix}/proxy/npm/-/tarball/{encoded}"));
+                        *value = Value::String(format!("/proxy/npm/-/tarball/{encoded}"));
                     }
                 } else {
-                    rewrite_tarballs(value, upstream, route_prefix, allowed);
+                    rewrite_tarballs(value, upstream, allowed);
                 }
             }
         }
         Value::Array(values) => values
             .iter_mut()
-            .for_each(|value| rewrite_tarballs(value, upstream, route_prefix, allowed)),
+            .for_each(|value| rewrite_tarballs(value, upstream, allowed)),
         _ => {}
     }
 }
 
-fn routed_download_url(route_prefix: &str, route: &str, mut upstream: Url) -> String {
+fn routed_download_url(route: &str, mut upstream: Url) -> String {
     let fragment = upstream.fragment().map(str::to_owned);
     upstream.set_fragment(None);
     let encoded = URL_SAFE_NO_PAD.encode(upstream.as_str());
-    let mut routed = format!("{route_prefix}{route}/{encoded}");
+    let mut routed = format!("{route}/{encoded}");
     if let Some(fragment) = fragment {
         routed.push('#');
         routed.push_str(&fragment);
