@@ -1,4 +1,4 @@
-use crate::{artifact::ArtifactId, channel::ChannelId};
+use crate::artifact::ArtifactId;
 use std::{
     hash::{Hash, Hasher},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -30,15 +30,15 @@ impl RecentUse {
         }
     }
 
-    pub(crate) fn mark(&self, channel: ChannelId, artifact: ArtifactId) {
+    pub(crate) fn mark(&self, artifact: ArtifactId) {
         let filter = &self.filters[self.active.load(Ordering::Relaxed) & 1];
-        for position in self.positions(channel, artifact) {
+        for position in self.positions(artifact) {
             filter[position / 64].fetch_or(1 << (position % 64), Ordering::Relaxed);
         }
     }
 
-    pub(crate) fn seen(&self, channel: ChannelId, artifact: ArtifactId) -> bool {
-        let positions = self.positions(channel, artifact);
+    pub(crate) fn seen(&self, artifact: ArtifactId) -> bool {
+        let positions = self.positions(artifact);
         self.contains(0, &positions) || self.contains(1, &positions)
     }
 
@@ -59,9 +59,8 @@ impl RecentUse {
         })
     }
 
-    fn positions(&self, channel: ChannelId, artifact: ArtifactId) -> [usize; PROBES] {
+    fn positions(&self, artifact: ArtifactId) -> [usize; PROBES] {
         let mut base = std::collections::hash_map::DefaultHasher::new();
-        channel.hash(&mut base);
         artifact.digest().as_bytes().hash(&mut base);
         let seed = base.finish();
         // Kirsch-Mitzenmacher: two independent halves of the one hash generate every

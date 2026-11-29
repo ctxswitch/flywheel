@@ -9,10 +9,15 @@
 //! it lands in the scratch directory, and anything missing falls back to a normal
 //! get, so correctness never depends on it.
 
-use crate::manifest::{
+use super::manifest::{
     MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
-    REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
-    REQUEST_SESSION_HEADER,
+};
+use crate::{
+    clock::{Clock, SystemClock},
+    telemetry::{
+        REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
+        REQUEST_SESSION_HEADER,
+    },
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use sha2::{Digest as _, Sha256};
@@ -28,16 +33,16 @@ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What this build actually touched: action hex → (output hex, logical size).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UsedEntry {
-    pub output: String,
-    pub size: u64,
+pub(super) struct UsedEntry {
+    pub(super) output: String,
+    pub(super) size: u64,
 }
 
 /// The only state shared between the protocol loop and the prefetch task.
 #[derive(Default)]
-pub struct SessionState {
-    pub manifest: OnceLock<Manifest>,
-    pub used: Mutex<HashMap<String, UsedEntry>>,
+pub(super) struct SessionState {
+    pub(super) manifest: OnceLock<Manifest>,
+    pub(super) used: Mutex<HashMap<String, UsedEntry>>,
     /// Outputs the prefetch pool is downloading right now. A foreground get for
     /// one of these waits for the in-flight download instead of fetching the
     /// same bytes a second time.
@@ -45,7 +50,7 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    pub fn record_used(&self, action: String, output: String, size: u64) {
+    pub(super) fn record_used(&self, action: String, output: String, size: u64) {
         self.used
             .lock()
             .expect("used map lock")
@@ -55,7 +60,7 @@ impl SessionState {
     /// Answers a get locally when the manifest knows the action and a verified
     /// scratch file of the right size already exists. The file only exists if the
     /// prefetch task (or an earlier get) verified its digest before writing it.
-    pub fn manifest_entry(&self, action: &str) -> Option<ManifestEntry> {
+    pub(super) fn manifest_entry(&self, action: &str) -> Option<ManifestEntry> {
         self.manifest.get()?.entries.get(action).cloned()
     }
 
@@ -78,7 +83,7 @@ impl SessionState {
     /// The completion signal of an in-flight download of `output`, if any. The
     /// signal resolves when the download ends, however it ends; the caller
     /// rechecks the disk to learn whether it succeeded.
-    pub fn download_in_progress(&self, output: &str) -> Option<watch::Receiver<()>> {
+    pub(super) fn download_in_progress(&self, output: &str) -> Option<watch::Receiver<()>> {
         self.inflight
             .lock()
             .expect("inflight map lock")
@@ -108,7 +113,7 @@ impl Drop for InflightDownload<'_> {
 /// Merges the stored manifest with this build's usage: union so CI shards and
 /// multiple targets sharing a label accumulate instead of thrashing, drop entries
 /// not seen for two weeks, and cap the size by evicting the oldest.
-pub fn merge_manifest(
+pub(super) fn merge_manifest(
     stored: Option<Manifest>,
     used: &HashMap<String, UsedEntry>,
     now: u64,
@@ -147,7 +152,7 @@ pub fn merge_manifest(
 /// The label names the manifest so consecutive builds of the same thing find each
 /// other: an explicit `--session` wins, then the Go module being built plus its
 /// target platform, then the working directory.
-pub fn session_label(explicit: Option<&str>, cwd: &Path) -> String {
+pub(super) fn session_label(explicit: Option<&str>, cwd: &Path) -> String {
     if let Some(label) = explicit {
         return label.to_owned();
     }
@@ -159,7 +164,7 @@ pub fn session_label(explicit: Option<&str>, cwd: &Path) -> String {
     )
 }
 
-pub fn compose_label(module: Option<&str>, goos: &str, goarch: &str, cwd: &Path) -> String {
+pub(super) fn compose_label(module: Option<&str>, goos: &str, goarch: &str, cwd: &Path) -> String {
     match module {
         Some(module) => format!("{module} {goos}/{goarch}"),
         None => cwd.to_string_lossy().into_owned(),
@@ -167,7 +172,7 @@ pub fn compose_label(module: Option<&str>, goos: &str, goarch: &str, cwd: &Path)
 }
 
 /// Extracts the module path from `go.mod` contents.
-pub fn parse_module_path(go_mod: &str) -> Option<String> {
+pub(super) fn parse_module_path(go_mod: &str) -> Option<String> {
     for line in go_mod.lines() {
         let line = line.split("//").next().unwrap_or("").trim();
         if let Some(path) = line.strip_prefix("module") {
@@ -212,25 +217,30 @@ fn host_goarch() -> &'static str {
     }
 }
 
-pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 /// The hex digest naming the empty body: every zero-size action resolves to this
 /// one output, so a single synthesized empty file answers all of them locally.
 const EMPTY_OUTPUT: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+async fn fetch_manifest(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    manifest_key: &str,
+) -> anyhow::Result<Option<Manifest>> {
+    Ok(match super::send_get(client, base, manifest_key).await? {
+        Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
+            .ok()
+            .filter(|manifest| manifest.version == MANIFEST_VERSION),
+        None => None,
+    })
+}
 
 /// The startup task: fetch the stored manifest by its cache key — the same plain
 /// GET `finalize` issues — then warm the object directory with bounded parallel
 /// cache GETs. Any failure — a dropped connection, a body that fails verification
 /// — degrades to fewer warm objects; everything simply falls back to normal gets.
-pub async fn run_prefetch(
+pub(super) async fn run_prefetch(
     client: reqwest::Client,
     base: reqwest::Url,
-    token: Option<String>,
     directory: PathBuf,
     manifest_key: String,
     concurrency: usize,
@@ -239,7 +249,6 @@ pub async fn run_prefetch(
     if let Err(error) = prefetch(
         &client,
         &base,
-        token.as_deref(),
         &directory,
         &manifest_key,
         concurrency,
@@ -254,20 +263,15 @@ pub async fn run_prefetch(
 async fn prefetch(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     manifest_key: &str,
     concurrency: usize,
     state: &SessionState,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    let manifest = match super::send_get(client, base, token, manifest_key).await? {
-        Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
-            .ok()
-            .filter(|manifest| manifest.version == MANIFEST_VERSION)
-            .unwrap_or_else(Manifest::empty),
-        None => Manifest::empty(),
-    };
+    let manifest = fetch_manifest(client, base, manifest_key)
+        .await?
+        .unwrap_or_else(Manifest::empty);
     let manifest = state.manifest.get_or_init(|| manifest);
 
     // One download per distinct output: several actions can share one body.
@@ -336,7 +340,6 @@ async fn prefetch(
                 match download_object(
                     client,
                     base,
-                    token,
                     directory,
                     manifest_key,
                     concurrency,
@@ -385,7 +388,6 @@ async fn prefetch(
 async fn download_object(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     manifest_key: &str,
     concurrency: usize,
@@ -397,15 +399,13 @@ async fn download_object(
     if super::file_has_size(&path, entry.size).await {
         return Ok(None);
     }
-    let mut request = client
-        .get(base.join(&format!("go-{action}"))?)
+    let response = client
+        .get(base.join(&super::go_action_key(action))?)
         .header(REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH)
         .header(REQUEST_PREFETCH_CONCURRENCY_HEADER, concurrency)
-        .header(REQUEST_SESSION_HEADER, manifest_key);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await?;
+        .header(REQUEST_SESSION_HEADER, manifest_key)
+        .send()
+        .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -453,10 +453,9 @@ async fn spool_verified(
 /// Writes the merged manifest back, best-effort under a short timeout: GET the
 /// stored manifest fresh (a concurrent shard may have written since startup), merge
 /// with what this build used, PUT the union.
-pub async fn finalize(
+pub(super) async fn finalize(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     manifest_key: &str,
     state: &SessionState,
 ) {
@@ -465,21 +464,9 @@ pub async fn finalize(
         return;
     }
     let update = async {
-        let stored = match super::send_get(client, base, token, manifest_key).await? {
-            Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
-                .ok()
-                .filter(|manifest| manifest.version == MANIFEST_VERSION),
-            None => None,
-        };
-        let merged = merge_manifest(stored, &used, unix_now());
-        super::send_put(
-            client,
-            base,
-            token,
-            manifest_key,
-            serde_json::to_vec(&merged)?,
-        )
-        .await
+        let stored = fetch_manifest(client, base, manifest_key).await?;
+        let merged = merge_manifest(stored, &used, SystemClock.now());
+        super::send_put(client, base, manifest_key, serde_json::to_vec(&merged)?).await
     };
     match tokio::time::timeout(FINALIZE_TIMEOUT, update).await {
         Ok(Ok(())) => {}

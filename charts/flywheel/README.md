@@ -59,10 +59,7 @@ The default chart deploys an agent Deployment and a client-facing Service. Every
 computes the same consistent-hash ring from the ready shard SRV records. Clients use the
 Service and never contact a shard directly.
 
-This topology is appropriate for general package and build-cache traffic. The shared
-Service supports only bare routes, which select the open Default Channel. The agent rejects
-channel management and `/channels/...` traffic because channel state is not replicated
-between shards.
+This topology is appropriate for general package and build-cache traffic.
 
 ### Pod-local agents
 
@@ -77,10 +74,9 @@ helm upgrade --install flywheel charts/flywheel \
 ```
 
 Configure each sidecar with the chart's SRV name and point its workload at
-`http://127.0.0.1:9080`. A pod-local agent still uses bare Default Channel routes. This is
-the required topology for `flywheel cacheprog` prefetch against replicated shards: the
-session-manifest GET and each parallel prefetch download are ordinary cache requests the
-sidecar routes to the shard that owns them. See the
+`http://127.0.0.1:9080`. This is the required topology for `flywheel cacheprog` prefetch
+against replicated shards: the session-manifest GET and each parallel prefetch download
+are ordinary cache requests the sidecar routes to the shard that owns them. See the
 [operations guide](../../docs/operations.md#pod-local-agent-sidecar) for a complete Pod
 fragment and rollout checks. The recommended native sidecar lifecycle is stable in
 Kubernetes 1.33; Kubernetes 1.32 clusters can use the regular multi-container form with an
@@ -115,10 +111,9 @@ The configured low and high watermarks are free-space thresholds for each PVC, n
 cluster-wide quota. Leave enough capacity above the emergency headroom for RocksDB,
 temporary uploads, and filesystem variance.
 
-Treat `shards.config.defaultExpirySeconds` as immutable after the first shard PVC is
-initialized. Startup preserves the Default Channel's persisted expiry, so changing this
-value affects only new PVCs and can make retention differ between existing and joining
-shards. A scaled deployment has no channel control plane to patch that record everywhere.
+Changing `shards.config.expirySeconds` takes effect on shard restart for new publications
+and future maintenance requeues; existing queue entries keep their current soft deadline
+until examined.
 
 ## Scheduling and updates
 
@@ -162,9 +157,9 @@ Pod uses `fsGroup: 65532` so the data volume must support Kubernetes ownership c
 the StorageClass does not, arrange the volume ownership through the storage driver rather
 than running Flywheel as root.
 
-The chart serves HTTP. Terminate authenticated TLS at a trusted ingress or service mesh
-before traffic crosses an untrusted network. `POST /channels`, health, and metrics are
-application-unauthenticated, and the shared agent exposes the open Default Channel.
+The chart serves plain, unauthenticated HTTP. Terminate TLS and enforce access control at
+a trusted ingress, network policy, or service mesh before traffic crosses an untrusted
+network.
 
 Ingress controllers and external proxies need controller-specific settings for Flywheel's
 large streaming requests. Set body-size, request/read timeout, and request/response

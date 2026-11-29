@@ -2,13 +2,13 @@ pub mod agent;
 pub mod artifact;
 pub mod cache;
 pub mod cacheprog;
-pub mod channel;
 pub mod cli;
 pub mod clock;
 pub mod config;
-pub mod manifest;
 pub mod proxy;
 pub mod reference;
+#[cfg(test)]
+mod reference_test;
 mod storage;
 pub mod telemetry;
 pub mod transport;
@@ -16,7 +16,6 @@ pub mod transport;
 use cache::{
     CacheDependencies, CacheService, FreeSpace, SpaceLedger, SpacePolicy, StatvfsFreeSpace,
 };
-use channel::{ChannelGates, ChannelService};
 use clock::{Clock, SystemClock};
 use config::Config;
 use proxy::ProxyService;
@@ -52,25 +51,12 @@ impl Flywheel {
     ) -> anyhow::Result<Self> {
         config.validate()?;
         tokio::fs::create_dir_all(&config.data_dir).await?;
-        let metadata = Arc::new(RocksMetadata::open(config.data_dir.join("metadata")).await?);
-        let files = Arc::new(
-            ArtifactFiles::open(
-                config.data_dir.join("artifacts"),
-                config.reservation_extent_bytes,
-            )
-            .await?,
-        );
-        let channel_gates = Arc::new(ChannelGates::default());
-        let channels = Arc::new(ChannelService::new(
-            Arc::clone(&metadata),
-            Arc::clone(&files),
-            Arc::clone(&channel_gates),
-            Arc::clone(&clock),
-        ));
-        channels
-            .ensure_default(config.default_expiry_seconds)
-            .await?;
-        channels.resume_deletions().await?;
+        let metadata = RocksMetadata::open(config.data_dir.join("metadata")).await?;
+        let files = ArtifactFiles::open(
+            config.data_dir.join("artifacts"),
+            config.reservation_extent_bytes,
+        )
+        .await?;
         let metrics = Arc::new(Metrics::new(config.foreground_concurrency)?);
         let space = Arc::new(SpaceLedger::new(
             free_space,
@@ -81,14 +67,15 @@ impl Flywheel {
             },
         ));
         let cache = Arc::new(CacheService::new(CacheDependencies {
-            metadata: metadata.clone(),
-            files: Arc::clone(&files),
+            metadata,
+            files,
             max_upload_bytes: config.max_upload_bytes,
+            expiry_seconds: config.expiry_seconds,
             space,
-            channel_gates: Arc::clone(&channel_gates),
             clock: Arc::clone(&clock),
             metrics: Arc::clone(&metrics),
             bloom_bits: config.bloom_bits,
+            reclaim_candidate_limit: config.reclaim_candidate_limit,
             reclaim_byte_limit: config.reclaim_byte_limit,
             orphan_scan_limit: config.orphan_scan_limit,
         }));
@@ -101,9 +88,7 @@ impl Flywheel {
         let foreground = Arc::new(tokio::sync::Semaphore::new(config.foreground_concurrency));
         Ok(Self {
             state: Arc::new(AppState {
-                config,
                 cache,
-                channels,
                 proxy,
                 metrics,
                 foreground,
@@ -116,11 +101,7 @@ impl Flywheel {
     }
 
     pub async fn run_maintenance_once(&self) -> Result<usize, cache::CacheError> {
-        let reclaimed = self
-            .state
-            .cache
-            .run_maintenance_once(self.state.config.reclaim_candidate_limit)
-            .await?;
+        let reclaimed = self.state.cache.run_maintenance_once().await?;
         self.state.cache.rotate_recency();
         Ok(reclaimed)
     }

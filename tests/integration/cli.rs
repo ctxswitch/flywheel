@@ -55,7 +55,7 @@ fn serve_arguments_map_onto_the_configuration() {
         "/tmp/flywheel-mapping",
         "--max-upload-bytes",
         "11",
-        "--default-expiry-seconds",
+        "--expiry-seconds",
         "12",
         "--foreground-concurrency",
         "13",
@@ -103,7 +103,7 @@ fn serve_arguments_map_onto_the_configuration() {
 
     assert_eq!(config.data_dir, Path::new("/tmp/flywheel-mapping"));
     assert_eq!(config.max_upload_bytes, 11);
-    assert_eq!(config.default_expiry_seconds, 12);
+    assert_eq!(config.expiry_seconds, 12);
     assert_eq!(config.foreground_concurrency, 13);
     assert_eq!(config.reservation_extent_bytes, 14);
     assert_eq!(config.low_watermark_bytes, 15);

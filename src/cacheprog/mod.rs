@@ -1,5 +1,10 @@
 #[cfg(test)]
 mod cacheprog_test;
+#[cfg(test)]
+mod session_test;
+
+pub mod manifest;
+mod session;
 
 use crate::cli::CacheprogArgs;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -15,9 +20,11 @@ use std::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use ulid::Ulid;
 
-pub mod session;
-
 use session::SessionState;
+
+fn go_action_key(action: &str) -> String {
+    format!("go-{action}")
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -167,13 +174,12 @@ where
         args.session.as_deref(),
         &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     );
-    let manifest_key = crate::manifest::manifest_key(&label);
+    let manifest_key = manifest::manifest_key(&label);
     // Always fetch the manifest — one GET that powers zero-elision and local
     // answering. Concurrency 0 disables only the parallel object downloads.
     let mut prefetch_task = Some(tokio::spawn(session::run_prefetch(
         client.clone(),
         base.clone(),
-        args.token.clone(),
         directory.clone(),
         manifest_key.clone(),
         args.prefetch_concurrency,
@@ -206,7 +212,6 @@ where
                 &mut prefetch_task,
                 &client,
                 &base,
-                args.token.as_deref(),
                 &manifest_key,
                 &session_state,
             )
@@ -260,7 +265,6 @@ where
                     in_flight.push(execute_request(
                         &client,
                         &base,
-                        args.token.as_deref(),
                         &directory,
                         &session_state,
                         request,
@@ -274,7 +278,6 @@ where
         &mut prefetch_task,
         &client,
         &base,
-        args.token.as_deref(),
         &manifest_key,
         &session_state,
     )
@@ -299,7 +302,6 @@ async fn finish_session(
     task: &mut Option<tokio::task::JoinHandle<()>>,
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     manifest_key: &str,
     state: &SessionState,
 ) {
@@ -307,7 +309,7 @@ async fn finish_session(
         task.abort();
         let _ = task.await;
     }
-    session::finalize(client, base, token, manifest_key, state).await;
+    session::finalize(client, base, manifest_key, state).await;
 }
 
 async fn read_protocol_line(
@@ -333,7 +335,6 @@ async fn read_protocol_line(
 async fn execute_request(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     session: &SessionState,
     request: Request,
@@ -341,19 +342,8 @@ async fn execute_request(
 ) -> Response {
     let id = request.id;
     let response = match request.command.as_str() {
-        "put" => {
-            put(
-                client,
-                base,
-                token,
-                directory,
-                session,
-                request,
-                &encoded_body,
-            )
-            .await
-        }
-        "get" => get(client, base, token, directory, session, request).await,
+        "put" => put(client, base, directory, session, request, &encoded_body).await,
+        "get" => get(client, base, directory, session, request).await,
         command => Err(anyhow::anyhow!("unsupported command {command}")),
     };
     response.unwrap_or_else(|error| Response {
@@ -366,7 +356,6 @@ async fn execute_request(
 async fn put(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     session: &SessionState,
     request: Request,
@@ -391,7 +380,7 @@ async fn put(
     let action = hex::encode(&request.action_id);
     // One upload per object: the body lives directly under the per-action key, and
     // server-side content addressing preserves dedup across actions.
-    send_put(client, base, token, &format!("go-{action}"), body).await?;
+    send_put(client, base, &go_action_key(&action), body).await?;
     session.record_used(action, output, request.body_size);
     Ok(Response {
         id: request.id,
@@ -403,7 +392,6 @@ async fn put(
 async fn get(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     directory: &Path,
     session: &SessionState,
     request: Request,
@@ -437,7 +425,7 @@ async fn get(
             });
         }
     }
-    let Some(response) = send_get(client, base, token, &format!("go-{action}")).await? else {
+    let Some(response) = send_get(client, base, &go_action_key(&action)).await? else {
         return Ok(Response {
             id: request.id,
             miss: true,
@@ -479,15 +467,10 @@ async fn get(
 async fn send_put(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     key: &str,
     body: Vec<u8>,
 ) -> anyhow::Result<()> {
-    let mut request = client.put(base.join(key)?).body(body);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await?;
+    let response = client.put(base.join(key)?).body(body).send().await?;
     anyhow::ensure!(
         response.status().is_success(),
         "cache PUT returned {}",
@@ -499,14 +482,9 @@ async fn send_put(
 async fn send_get(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    token: Option<&str>,
     key: &str,
 ) -> anyhow::Result<Option<reqwest::Response>> {
-    let mut request = client.get(base.join(key)?);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await?;
+    let response = client.get(base.join(key)?).send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }

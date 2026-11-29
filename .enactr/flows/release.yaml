@@ -15,7 +15,7 @@ agents:
 actions:
   - label: Preflight release
     key: resolve-tag
-    image: alpine:3.22
+    uses: alpine:3.22
     secrets:
       GH_TOKEN: enactr://GH_TOKEN
     command: |
@@ -45,7 +45,7 @@ actions:
 
   - label: Release checks
     key: release-checks
-    image: rust:1.94-bookworm
+    uses: rust:1.94-bookworm
     timeout: 60m
     command: |
       set -eu
@@ -62,7 +62,7 @@ actions:
     actions:
       - label: Build linux/amd64 image
         key: image-amd64
-        image: quay.io/buildah/stable:v1.43
+        uses: quay.io/buildah/stable:v1.43
         agents:
           queue: build-amd64
         timeout: 90m
@@ -91,7 +91,7 @@ actions:
 
       - label: Build linux/arm64 image
         key: image-arm64
-        image: quay.io/buildah/stable:v1.43
+        uses: quay.io/buildah/stable:v1.43
         agents:
           queue: build-arm64
         timeout: 90m
@@ -120,7 +120,7 @@ actions:
 
   - label: Publish multi-architecture manifests
     key: image-manifest
-    image: quay.io/buildah/stable:v1.43
+    uses: quay.io/buildah/stable:v1.43
     depends_on: [image-amd64, image-arm64]
     timeout: 20m
     env:
@@ -150,7 +150,7 @@ actions:
 
   - label: Publish Helm chart
     key: helm
-    image: alpine/helm:3.20.2
+    uses: alpine/helm:3.20.2
     depends_on: [image-manifest]
     timeout: 20m
     git:
@@ -187,7 +187,7 @@ actions:
 
   - label: Publish GitHub release
     key: github-release
-    image: alpine:3.22
+    uses: alpine:3.22
     depends_on: [image-manifest, helm]
     timeout: 20m
     secrets:

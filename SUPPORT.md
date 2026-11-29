@@ -21,7 +21,7 @@ Open a GitHub issue with:
 - For Kubernetes problems, chart version and relevant values or rendered resource fragments.
 
 Use a minimal reproducer whenever possible. Do not attach cache data or logs that contain private
-package names, source URLs, authorization headers, or channel tokens.
+package names, source URLs, or authorization headers.
 
 ## Feature requests and questions
 

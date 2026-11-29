@@ -60,9 +60,9 @@ The release publishes the Helm index from a native `gh-pages` worktree; the
 action packages the exact run commit from a GitHub source archive so the
 worktree remains single-purpose.
 
-The original CI topology is represented by separate `ci` and `main` flows.
-Format and Clippy fan out first; Test and the release build then run in
-parallel, while Coverage waits specifically for Test.
+The original CI topology is represented by separate `ci` and `main` flows. On pull requests
+(`ci`), Format and Clippy fan out first, followed by Test. On `main`, Test and the release
+build run in parallel, while Coverage waits specifically for Test.
 
 Two GitHub Actions behaviors do not yet have direct Enactr equivalents in these
 flows:

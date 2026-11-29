@@ -6,7 +6,7 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use flywheel::{Flywheel, channel::ChannelId, config::Config};
+use flywheel::{Flywheel, config::Config};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -30,32 +30,6 @@ async fn call_accepting(
     app.oneshot(
         Request::get(path)
             .header(header::ACCEPT, accept)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
-async fn call_authorized(app: axum::Router, path: &str, token: &str) -> axum::response::Response {
-    app.oneshot(
-        Request::get(path)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
-async fn call_with_raw_authorization(
-    app: axum::Router,
-    path: &str,
-    token: &str,
-) -> axum::response::Response {
-    app.oneshot(
-        Request::get(path)
-            .header(header::AUTHORIZATION, token)
             .body(Body::empty())
             .unwrap(),
     )
@@ -688,43 +662,6 @@ async fn wildcard_accept_ranges_never_outrank_a_named_representation() {
 }
 
 #[tokio::test]
-async fn protected_cargo_registry_accepts_credential_provider_authorization() {
-    let directory = TempDir::new().unwrap();
-    let app = Flywheel::open(Config::new(directory.path()))
-        .await
-        .unwrap()
-        .router();
-    let registered = app
-        .clone()
-        .oneshot(
-            Request::post("/channels")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"access_control": true}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let registered: Value =
-        serde_json::from_slice(&to_bytes(registered.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
-    let channel = registered["channel"].as_str().unwrap();
-    let token = registered["token"].as_str().unwrap();
-    let config_path = format!("/channels/{channel}/proxy/cargo/index/config.json");
-
-    let challenge = call(app.clone(), &config_path).await;
-    assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
-    assert!(challenge.headers().contains_key(header::WWW_AUTHENTICATE));
-
-    let config = call_with_raw_authorization(app, &config_path, token).await;
-    assert_eq!(config.status(), StatusCode::OK);
-    let config: Value =
-        serde_json::from_slice(&to_bytes(config.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(config["auth-required"], true);
-
-    assert!(token.starts_with("flywheel_"));
-}
-
-#[tokio::test]
 async fn python_rewritten_files_retain_metadata_signatures_and_provenance() {
     const PYTHON_JSON: &str = "application/vnd.pypi.simple.v1+json";
 
@@ -1014,257 +951,6 @@ async fn package_cache_keys_separate_metadata_variants_from_download_urls() {
     server.abort();
 }
 
-#[tokio::test]
-async fn default_channel_proxy_cache_preserves_each_requests_route_form() {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&hits);
-    let upstream = Router::new().route(
-        "/python/{project}/",
-        get(move || {
-            let counted = Arc::clone(&counted);
-            async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                (
-                    [(header::CONTENT_TYPE, "text/html")],
-                    "<a href=\"../files/demo.whl\">demo</a>",
-                )
-            }
-        }),
-    );
-    let (base, server) = serve(upstream).await;
-    let directory = TempDir::new().unwrap();
-    let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
-    let app = Flywheel::open(config).await.unwrap().router();
-    let default_prefix = format!("/channels/{}", ChannelId::DEFAULT);
-
-    let bare = call(app.clone(), "/proxy/python/simple/demo/").await;
-    assert_eq!(bare.status(), StatusCode::OK);
-    let bare = String::from_utf8(
-        to_bytes(bare.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(bare.contains("href=\"/proxy/python/files/"));
-    assert!(!bare.contains(&default_prefix));
-
-    let prefixed_path = format!("{default_prefix}/proxy/python/simple/demo/");
-    let prefixed = call(app.clone(), &prefixed_path).await;
-    assert_eq!(prefixed.status(), StatusCode::OK);
-    let prefixed = String::from_utf8(
-        to_bytes(prefixed.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(prefixed.contains(&format!("href=\"{default_prefix}/proxy/python/files/")));
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    let first_prefixed = call(
-        app.clone(),
-        &format!("{default_prefix}/proxy/python/simple/reverse/"),
-    )
-    .await;
-    let first_prefixed = String::from_utf8(
-        to_bytes(first_prefixed.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(first_prefixed.contains(&format!("href=\"{default_prefix}/proxy/python/files/")));
-
-    let then_bare = call(app, "/proxy/python/simple/reverse/").await;
-    let then_bare = String::from_utf8(
-        to_bytes(then_bare.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(then_bare.contains("href=\"/proxy/python/files/"));
-    assert!(!then_bare.contains(&default_prefix));
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn channel_package_routes_use_canonical_prefixes_and_cargo_auth_metadata() {
-    let upstream = Router::new()
-        .route("/go/example.com/mod/@v/list", get(|| async { "v1.0.0\n" }))
-        .route(
-            "/python/demo/",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/html")],
-                    "<a href=\"../files/demo.whl\">demo</a>",
-                )
-            }),
-        )
-        .route("/python/files/demo.whl", get(|| async { "wheel-bytes" }))
-        .route(
-            "/npm/demo",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    json!({"name":"demo","dist":{"tarball":"demo/-/demo.tgz"}}).to_string(),
-                )
-            }),
-        )
-        .route("/npm/demo/-/demo.tgz", get(|| async { "tgz-bytes" }))
-        .route(
-            "/cargo/de/mo/demo",
-            get(|| async { "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n" }),
-        )
-        .route(
-            "/crates/demo/demo-1.0.0.crate",
-            get(|| async { "crate-bytes" }),
-        );
-    let (base, server) = serve(upstream).await;
-
-    let directory = TempDir::new().unwrap();
-    let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
-    config.python_upstream = format!("{base}/python/");
-    config.npm_upstream = format!("{base}/npm/");
-    config.cargo_index_upstream = format!("{base}/cargo/");
-    config.cargo_crate_upstream = format!("{base}/crates/");
-    let app = Flywheel::open(config).await.unwrap().router();
-    let registered = app
-        .clone()
-        .oneshot(
-            Request::post("/channels")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"access_control": true}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(registered.status(), StatusCode::CREATED);
-    let registered: Value =
-        serde_json::from_slice(&to_bytes(registered.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
-    let channel = registered["channel"].as_str().unwrap();
-    let token = registered["token"].as_str().unwrap();
-    let prefix = format!("/channels/{channel}");
-
-    let go = call_authorized(
-        app.clone(),
-        &format!("{prefix}/proxy/go/example.com/mod/@v/list"),
-        token,
-    )
-    .await;
-    assert_eq!(go.status(), StatusCode::OK);
-    assert_eq!(
-        to_bytes(go.into_body(), usize::MAX).await.unwrap(),
-        "v1.0.0\n"
-    );
-
-    let python = call_authorized(
-        app.clone(),
-        &format!("{prefix}/proxy/python/simple/demo/"),
-        token,
-    )
-    .await;
-    assert_eq!(python.status(), StatusCode::OK);
-    let python = String::from_utf8(
-        to_bytes(python.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    let wheel = python
-        .split("href=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    assert!(wheel.starts_with(&format!("{prefix}/proxy/python/files/")));
-    assert_eq!(
-        to_bytes(
-            call_authorized(app.clone(), wheel, token).await.into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap(),
-        "wheel-bytes",
-    );
-
-    let npm = call_authorized(app.clone(), &format!("{prefix}/proxy/npm/demo"), token).await;
-    assert_eq!(npm.status(), StatusCode::OK);
-    let npm: Value =
-        serde_json::from_slice(&to_bytes(npm.into_body(), usize::MAX).await.unwrap()).unwrap();
-    let tarball = npm["dist"]["tarball"].as_str().unwrap();
-    assert!(tarball.starts_with(&format!("{prefix}/proxy/npm/-/tarball/")));
-    assert_eq!(
-        to_bytes(
-            call_authorized(app.clone(), tarball, token)
-                .await
-                .into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap(),
-        "tgz-bytes",
-    );
-
-    let cargo_config: Value = serde_json::from_slice(
-        &to_bytes(
-            call_authorized(
-                app.clone(),
-                &format!("{prefix}/proxy/cargo/index/config.json"),
-                token,
-            )
-            .await
-            .into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(cargo_config["auth-required"], true);
-    assert_eq!(cargo_config["dl"], format!("{prefix}/proxy/cargo/crates"));
-    assert_eq!(
-        to_bytes(
-            call_authorized(
-                app.clone(),
-                &format!("{prefix}/proxy/cargo/index/de/mo/demo"),
-                token,
-            )
-            .await
-            .into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap(),
-        "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n",
-    );
-    assert_eq!(
-        to_bytes(
-            call_authorized(
-                app,
-                &format!("{prefix}/proxy/cargo/crates/demo/1.0.0/download"),
-                token,
-            )
-            .await
-            .into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap(),
-        "crate-bytes",
-    );
-
-    server.abort();
-}
-
 /// An encoded download URL pointing at an origin outside the protocol's allowlist is
 /// refused before any connection is made — same host, different port is a different
 /// origin.
@@ -1447,4 +1133,108 @@ async fn redirect_chains_beyond_the_hop_limit_fail() {
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn evicted_package_body_refetches_from_upstream_instead_of_returning_404() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/go/example.com/mod/@v/v1.0.0.zip",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                "zip-payload"
+            }
+        }),
+    );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    let first = call(app.clone(), "/proxy/go/example.com/mod/@v/v1.0.0.zip").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(first.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Simulate the body disappearing from disk while its proxy reference is still fresh.
+    std::fs::remove_dir_all(directory.path().join("artifacts/sha256")).unwrap();
+
+    let second = call(app, "/proxy/go/example.com/mod/@v/v1.0.0.zip").await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(second.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn adding_allowed_origin_invalidates_cached_rewritten_metadata() {
+    let cdn = Router::new().route("/demo-1.0.0.whl", get(|| async { "cdn-wheel" }));
+    let (cdn_base, cdn_server) = serve(cdn).await;
+    let index = Router::new().route(
+        "/python/demo/",
+        get({
+            let cdn_base = cdn_base.clone();
+            move || {
+                let cdn_base = cdn_base.clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        format!("<a href=\"{cdn_base}/demo-1.0.0.whl\">demo</a>"),
+                    )
+                }
+            }
+        }),
+    );
+    let (index_base, index_server) = serve(index).await;
+
+    let directory = TempDir::new().unwrap();
+    {
+        let mut config = Config::new(directory.path());
+        config.python_upstream = format!("{index_base}/python/");
+        let app = Flywheel::open(config).await.unwrap().router();
+        let before = call(app, "/proxy/python/simple/demo/").await;
+        assert_eq!(before.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(before.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        // Before allowlisting the CDN, the link stays pointing directly at the CDN.
+        assert!(html.contains(&format!("href=\"{cdn_base}/demo-1.0.0.whl\"")));
+    }
+
+    {
+        let mut config = Config::new(directory.path());
+        config.python_upstream = format!("{index_base}/python/");
+        config.proxy_allowed_origins = vec![cdn_base.clone()];
+        let app = Flywheel::open(config).await.unwrap().router();
+        let after = call(app, "/proxy/python/simple/demo/").await;
+        assert_eq!(after.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(after.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        // After allowlisting the CDN, the new origin policy misses the old key and rewrites it.
+        assert!(html.contains("href=\"/proxy/python/files/"));
+    }
+
+    index_server.abort();
+    cdn_server.abort();
 }

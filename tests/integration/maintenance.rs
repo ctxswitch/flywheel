@@ -1,6 +1,6 @@
 use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    body::Body,
+    http::{Request, StatusCode},
 };
 use flywheel::{Flywheel, cache::FreeSpace, clock::Clock, config::Config};
 use serde_json::json;
@@ -64,7 +64,7 @@ async fn status(app: axum::Router, request: Request<Body>) -> StatusCode {
 // only the soft deadline and recency filter decide reclamation.
 fn spacious(directory: &TempDir, expiry_seconds: u64) -> Config {
     let mut config = Config::new(directory.path());
-    config.default_expiry_seconds = expiry_seconds;
+    config.expiry_seconds = expiry_seconds;
     config.low_watermark_bytes = 1024;
     config.high_watermark_bytes = 2048;
     config.emergency_headroom_bytes = 0;
@@ -111,17 +111,12 @@ async fn deadline_reclaims_cold_artifact_after_soft_deadline() {
     let digest = hex::encode(Sha256::digest(body));
     let stored = directory
         .path()
-        .join("artifacts/00000000000000000000000000/sha256")
+        .join("artifacts/sha256")
         .join(&digest[0..2])
         .join(&digest[2..4])
         .join(&digest);
     assert!(!stored.exists());
-    assert!(
-        !directory
-            .path()
-            .join("artifacts/00000000000000000000000000/trash")
-            .exists()
-    );
+    assert!(!directory.path().join("artifacts/trash").exists());
 }
 
 // A GET marks approximate recency; a Normal-mode pass before rotation requeues the
@@ -165,77 +160,6 @@ async fn recent_use_requeues_hot_artifact() {
     assert_eq!(
         status(app, Request::get(&path).body(Body::empty()).unwrap()).await,
         StatusCode::OK
-    );
-}
-
-#[tokio::test]
-async fn maintenance_uses_each_active_channels_persisted_expiry() {
-    let directory = TempDir::new().unwrap();
-    let clock = Arc::new(ManualClock::new(1_000));
-    let space = Arc::new(ManualFreeSpace::new(1 << 40));
-    let flywheel = Flywheel::open_with_space(spacious(&directory, 1_000), clock.clone(), space)
-        .await
-        .unwrap();
-    let app = flywheel.router();
-    let registered = call(
-        app.clone(),
-        Request::post("/channels")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({"access_control": false, "expiry_seconds": 10}).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    let registered: serde_json::Value =
-        serde_json::from_slice(&to_bytes(registered.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
-    let channel = registered["channel"].as_str().unwrap();
-    let default_body = b"default lasts longer";
-    let (default_digest, default_path) = artifact(default_body);
-    let custom_body = b"custom expires first";
-    let (custom_digest, _) = artifact(custom_body);
-    let custom_path = format!("/channels/{channel}/artifacts/sha256/{custom_digest}");
-    assert_eq!(
-        status(
-            app.clone(),
-            Request::put(&default_path)
-                .body(Body::from(default_body.as_slice()))
-                .unwrap(),
-        )
-        .await,
-        StatusCode::CREATED,
-    );
-    assert_eq!(
-        status(
-            app.clone(),
-            Request::put(&custom_path)
-                .body(Body::from(custom_body.as_slice()))
-                .unwrap(),
-        )
-        .await,
-        StatusCode::CREATED,
-    );
-
-    clock.set(1_011);
-    assert_eq!(flywheel.run_maintenance_once().await.unwrap(), 1);
-    assert_eq!(
-        status(
-            app.clone(),
-            Request::get(&custom_path).body(Body::empty()).unwrap(),
-        )
-        .await,
-        StatusCode::NOT_FOUND,
-    );
-    assert_eq!(
-        status(
-            app,
-            Request::get(format!("/artifacts/sha256/{default_digest}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await,
-        StatusCode::OK,
     );
 }
 
@@ -306,7 +230,7 @@ async fn disk_pressure_evicts_oldest_first_ignoring_heat() {
     // Start with ample space so both publications reserve and commit successfully.
     let space = Arc::new(ManualFreeSpace::new(1 << 40));
     let mut config = Config::new(directory.path());
-    config.default_expiry_seconds = 1_000_000; // never deadline-expire during the test
+    config.expiry_seconds = 1_000_000; // never deadline-expire during the test
     config.low_watermark_bytes = 4096;
     config.high_watermark_bytes = 8192;
     config.emergency_headroom_bytes = 0;

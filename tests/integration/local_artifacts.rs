@@ -390,11 +390,7 @@ async fn concurrent_duplicate_put_commits_independently_before_the_leader() {
 
 fn stored_artifact_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
-    let mut pending = vec![
-        root.join("artifacts")
-            .join("00000000000000000000000000")
-            .join("sha256"),
-    ];
+    let mut pending = vec![root.join("artifacts").join("sha256")];
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
@@ -539,7 +535,7 @@ async fn get_self_heals_metadata_pointing_at_a_missing_body() {
     // Remove the underlying body directly, leaving only the metadata record.
     let file = directory
         .path()
-        .join("artifacts/00000000000000000000000000/sha256")
+        .join("artifacts/sha256")
         .join(&digest[0..2])
         .join(&digest[2..4])
         .join(&digest);
@@ -565,13 +561,11 @@ async fn startup_reconciliation_removes_abandoned_and_orphan_files() {
     let digest = digest(orphan_body);
     let orphan = directory
         .path()
-        .join("artifacts/00000000000000000000000000/sha256")
+        .join("artifacts/sha256")
         .join(&digest[0..2])
         .join(&digest[2..4])
         .join(&digest);
-    let temporary = directory
-        .path()
-        .join("artifacts/00000000000000000000000000/tmp/abandoned.part");
+    let temporary = directory.path().join("artifacts/tmp/abandoned.part");
     tokio::fs::create_dir_all(orphan.parent().unwrap())
         .await
         .unwrap();
@@ -634,4 +628,83 @@ async fn streaming_get_holds_the_transport_budget_and_sheds_with_429() {
         to_bytes(served.into_body(), usize::MAX).await.unwrap(),
         body.as_slice()
     );
+}
+
+#[tokio::test]
+async fn fresh_store_uses_flat_keys_and_record_schema_one() {
+    use rocksdb::{ColumnFamilyDescriptor, DB, IteratorMode, Options};
+
+    let directory = TempDir::new().unwrap();
+    let app = Flywheel::open(Config::new(directory.path()))
+        .await
+        .unwrap()
+        .router();
+    let body = b"flat layout";
+    let digest = digest(body);
+    assert_eq!(
+        call(
+            app.clone(),
+            Request::put(format!("/artifacts/sha256/{digest}"))
+                .body(Body::from(body.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .status(),
+        StatusCode::CREATED,
+    );
+    assert_eq!(
+        call(
+            app.clone(),
+            Request::put("/references/layout")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"algorithm": "sha256", "digest": digest}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT,
+    );
+    drop(app);
+
+    let mut families = DB::list_cf(&Options::default(), directory.path().join("metadata")).unwrap();
+    families.sort();
+    assert_eq!(
+        families,
+        ["artifacts", "default", "eviction", "meta", "references"],
+    );
+    let descriptors = families
+        .iter()
+        .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
+    let database = DB::open_cf_descriptors(
+        &Options::default(),
+        directory.path().join("metadata"),
+        descriptors,
+    )
+    .unwrap();
+    let meta = database.cf_handle("meta").unwrap();
+    assert_eq!(
+        database.get_cf(&meta, b"store-format").unwrap().unwrap(),
+        b"flywheel-cache-v1",
+    );
+    for (family_name, key_len) in [
+        ("artifacts", 32),
+        ("references", "layout".len()),
+        ("eviction", 8 + 32),
+    ] {
+        let family = database.cf_handle(family_name).unwrap();
+        let rows: Vec<_> = database
+            .iterator_cf(&family, IteratorMode::Start)
+            .map(Result::unwrap)
+            .collect();
+        assert!(!rows.is_empty(), "{family_name:?} should contain a row");
+        for (key, record) in rows {
+            assert_eq!(key.len(), key_len);
+            if family_name != "eviction" {
+                assert_eq!(record[0], 1);
+            }
+        }
+    }
+    assert!(directory.path().join("artifacts/sha256").is_dir());
 }

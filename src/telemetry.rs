@@ -1,7 +1,10 @@
 use crate::cache::SpaceSnapshot;
-use axum::{body::Body, response::Response};
+use axum::{
+    body::Body,
+    response::{IntoResponse, Response},
+};
 use futures_util::StreamExt;
-use http::{HeaderName, HeaderValue, Request, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header};
 use prometheus::{
     Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
     Registry, TextEncoder, core::Collector,
@@ -13,6 +16,38 @@ use std::{
 use tower_http::request_id::{MakeRequestId, RequestId};
 
 pub(crate) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Telemetry-only header naming why a request was sent. The shard and routing agent
+/// count speculative prefetch traffic separately from foreground traffic; the header
+/// never changes routing, admission, or the response.
+pub const REQUEST_PURPOSE_HEADER: &str = "x-flywheel-request-purpose";
+pub const REQUEST_PURPOSE_PREFETCH: &str = "prefetch";
+pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concurrency";
+/// Telemetry-only correlation label attached to prefetch object requests. The
+/// value is the manifest key of the session being prefetched and never affects
+/// routing or cache identity.
+pub const REQUEST_SESSION_HEADER: &str = "x-flywheel-session";
+
+pub(crate) fn request_id(headers: &HeaderMap) -> &str {
+    headers
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("invalid")
+}
+
+pub(crate) fn metrics_response(encoded: prometheus::Result<Vec<u8>>) -> Response {
+    match encoded {
+        Ok(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)
+            .body(Body::from(body))
+            .expect("static Prometheus response is valid"),
+        Err(error) => {
+            tracing::error!(%error, "Prometheus metrics encoding failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct MakeRequestUlid;
@@ -35,7 +70,6 @@ pub struct Metrics {
     misses: IntCounter,
     bytes_read: IntCounter,
     bytes_written: IntCounter,
-    authorization_denials: IntCounter,
     maintenance_reclaimed: IntCounter,
     maintenance_requeued: IntCounter,
     build_cache_bypasses: IntCounter,
@@ -90,11 +124,6 @@ impl Metrics {
             &registry,
             "flywheel_bytes_written_total",
             "Logical artifact bytes fully staged.",
-        )?;
-        let authorization_denials = int_counter(
-            &registry,
-            "flywheel_authorization_denials_total",
-            "Protected channel authorization denials.",
         )?;
         let maintenance_reclaimed = int_counter(
             &registry,
@@ -189,7 +218,6 @@ impl Metrics {
             misses,
             bytes_read,
             bytes_written,
-            authorization_denials,
             maintenance_reclaimed,
             maintenance_requeued,
             build_cache_bypasses,
@@ -235,10 +263,6 @@ impl Metrics {
 
     pub(crate) fn written(&self, bytes: u64) {
         self.bytes_written.inc_by(bytes);
-    }
-
-    pub(crate) fn authorization_denial(&self) {
-        self.authorization_denials.inc();
     }
 
     pub(crate) fn reclaimed(&self, count: u64) {
@@ -337,6 +361,30 @@ pub(crate) struct PrefetchObservation<R: PrefetchRecorder> {
 }
 
 impl<R: PrefetchRecorder> PrefetchObservation<R> {
+    /// Starts an observation when the request carries the telemetry-only prefetch
+    /// purpose header. Foreground traffic returns `None` without parsing the
+    /// session or concurrency headers.
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        recorder: Arc<R>,
+        route: Option<String>,
+    ) -> Option<Self> {
+        let prefetch = headers
+            .get(REQUEST_PURPOSE_HEADER)
+            .is_some_and(|value| value.as_bytes() == REQUEST_PURPOSE_PREFETCH.as_bytes());
+        prefetch.then(|| {
+            let session = headers
+                .get(REQUEST_SESSION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let configured_concurrency = headers
+                .get(REQUEST_PREFETCH_CONCURRENCY_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            Self::start(recorder, route, session, configured_concurrency)
+        })
+    }
+
     pub(crate) fn start(
         recorder: Arc<R>,
         route: Option<String>,

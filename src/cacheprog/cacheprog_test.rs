@@ -1,8 +1,9 @@
-use super::{Request, Response, read_protocol_line, run_with_io, run_with_shutdown, session};
-use crate::{
-    cli::CacheprogArgs,
+use super::{
+    Request, Response,
     manifest::{MANIFEST_MAX_AGE_SECONDS, MANIFEST_VERSION, Manifest, ManifestEntry, manifest_key},
+    read_protocol_line, run_with_io, run_with_shutdown, session,
 };
+use crate::cli::CacheprogArgs;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -38,7 +39,6 @@ async fn serve(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
 fn args(url: String, cache_dir: &std::path::Path) -> CacheprogArgs {
     CacheprogArgs {
         url,
-        token: None,
         cache_dir: Some(cache_dir.into()),
         ephemeral_cache: false,
         session: Some("cacheprog-test".into()),
@@ -369,7 +369,6 @@ async fn manifest_known_gets_answer_locally_without_any_request() {
     let response = super::get(
         &client,
         &base,
-        None,
         cache_dir.path(),
         &session,
         Request {
@@ -422,7 +421,6 @@ async fn locally_answered_gets_refresh_their_manifest_entry() {
     let response = super::get(
         &client,
         &base,
-        None,
         cache_dir.path(),
         &session,
         Request {
@@ -649,7 +647,6 @@ async fn prefetch_downloads_in_parallel_within_the_bound() {
     session::run_prefetch(
         reqwest::Client::new(),
         base,
-        None,
         directory.path().to_path_buf(),
         manifest_key("bound-test"),
         2,
@@ -701,7 +698,6 @@ async fn prefetch_publishes_only_verified_objects_and_tolerates_misses() {
     session::run_prefetch(
         reqwest::Client::new(),
         base,
-        None,
         directory.path().to_path_buf(),
         manifest_key("verify-test"),
         4,
@@ -851,7 +847,6 @@ async fn foreground_get_waits_for_a_queued_prefetch_download() {
     let prefetch = tokio::spawn(session::run_prefetch(
         client.clone(),
         base.clone(),
-        None,
         directory.path().to_path_buf(),
         manifest_key("queued-test"),
         1,
@@ -882,7 +877,6 @@ async fn foreground_get_waits_for_a_queued_prefetch_download() {
     let response = super::get(
         &client,
         &base,
-        None,
         directory.path(),
         &state,
         Request {
@@ -968,7 +962,6 @@ async fn zero_size_actions_are_elided_and_answered_locally() {
     session::run_prefetch(
         client.clone(),
         base.clone(),
-        None,
         directory.path().to_path_buf(),
         manifest_key("zero-test"),
         2,
@@ -992,7 +985,6 @@ async fn zero_size_actions_are_elided_and_answered_locally() {
     let response = super::get(
         &client,
         &base,
-        None,
         directory.path(),
         &state,
         Request {
@@ -1051,7 +1043,6 @@ async fn prefetch_requests_are_bounded_by_distinct_outputs() {
     session::run_prefetch(
         reqwest::Client::new(),
         base,
-        None,
         directory.path().to_path_buf(),
         manifest_key("ceiling-test"),
         4,

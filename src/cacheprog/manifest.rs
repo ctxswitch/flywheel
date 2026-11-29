@@ -1,5 +1,4 @@
-//! The session manifest: the prefetch vocabulary shared by the cacheprog helper
-//! and the shard HTTP service.
+//! The session manifest: the prefetch vocabulary owned by `flywheel cacheprog`.
 //!
 //! A manifest remembers which Go actions the previous build with the same session
 //! label used. It is stored server-side under an ordinary build-cache key derived
@@ -15,17 +14,6 @@ use std::collections::HashMap;
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_MAX_ENTRIES: usize = 32 * 1024;
 pub const MANIFEST_MAX_AGE_SECONDS: u64 = 14 * 24 * 60 * 60;
-
-/// Telemetry-only header naming why a request was sent. The agent counts
-/// speculative traffic separately from foreground traffic; the header never
-/// changes routing, admission, authorization, or the response.
-pub const REQUEST_PURPOSE_HEADER: &str = "x-flywheel-request-purpose";
-pub const REQUEST_PURPOSE_PREFETCH: &str = "prefetch";
-pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concurrency";
-/// Telemetry-only correlation label attached to prefetch object requests. The
-/// value is the manifest key of the session being prefetched and never affects
-/// routing or cache identity.
-pub const REQUEST_SESSION_HEADER: &str = "x-flywheel-session";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Manifest {

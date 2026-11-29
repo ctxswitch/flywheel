@@ -1,33 +1,31 @@
 # Flywheel cache
 
-Flywheel stores every cache operation inside a channel. A channel is the sole identity,
-isolation, authorization, retention, lifecycle, and deletion boundary.
+Flywheel is a single-scope, local-first artifact cache and package proxy. Each replica
+owns one local data directory containing content-addressed artifact bodies and an embedded
+RocksDB metadata store, with no built-in tenancy or application-level authentication.
 
 ## Language
 
-**Channel**: An isolated cache-data scope with a stable `ChannelId`, fixed access type,
-persisted expiry, lifecycle state, and creation time. The channel ID prefixes storage
-keys, file paths, locks, recency, proxy flights, and maintenance work.
+**Artifact**: An immutable, content-addressed byte body identified by the SHA-256 digest
+of its logical (uncompressed) bytes.
 
-**Default Channel**: The well-known open channel whose ID is the nil ULID
-`00000000000000000000000000`. Bare data routes select it. A bare route and the same
-route below `/channels/00000000000000000000000000` address exactly the same data.
+**Reference**: A mutable, non-pinning alias mapping a URL-safe name to an artifact
+identity. References do not protect their targets from eviction and may resolve to a miss.
 
-**Open Channel**: A channel that requires no credential. Registration returns no token.
+**Shard**: An independent Flywheel replica owning one local data directory. Shards do not
+replicate data to each other.
 
-**Protected Channel**: A channel whose registration returns a token once. Flywheel
-persists only its digest and requires the token for data, inspection, expiry updates,
-and deletion.
+**Routing Agent**: The optional `flywheel agent` process that discovers ready shards via
+DNS SRV and forwards requests to a single owner selected by consistent hashing.
 
 ## Invariants
 
-- Channel access is fixed at registration; only `expiry_seconds` is mutable.
-- The Default Channel is always open and active, and cannot be deleted.
-- Startup durably creates the Default Channel before readiness and never overwrites a
-  persisted expiry.
-- Deleting an ordinary channel fences final writes, removes all of its cache data, and
-  then removes its record. Startup resumes interrupted deletions.
-- Flywheel has no operational modes and no separate cache namespace abstraction.
-
-Use “namespace” only for unrelated infrastructure concepts such as Kubernetes release
-namespaces or Linux network namespaces.
+- Artifact identity is always the canonical lowercase SHA-256 digest of logical bytes.
+- A published artifact is complete; partial bodies are never visible to readers.
+- References do not pin their targets.
+- Raw artifact and Bazel CAS writes are crash-durable on the accepting disk; build-cache
+  and package-proxy writes are best effort.
+- Flywheel serves plain, unauthenticated HTTP; network isolation, TLS termination, and
+  access control belong at the deployment boundary.
+- Flywheel is a cache, not a system of record; every client must be able to regenerate or
+  refetch missing data.
