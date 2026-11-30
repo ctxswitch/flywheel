@@ -20,6 +20,11 @@ env:
 agents:
   queue: default
 
+resources:
+  build:
+    cpu: "2"
+    memory: 6Gi
+
 actions:
   - group: Static checks
     actions:
@@ -34,6 +39,7 @@ actions:
       - label: Clippy
         key: clippy
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 30m
         command: |
           set -eu
@@ -48,6 +54,7 @@ actions:
       - label: Test
         key: test
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 40m
         command: |
           set -eu
