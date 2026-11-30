@@ -3,6 +3,8 @@ mod reservation;
 
 #[cfg(test)]
 mod artifact_files_test;
+#[cfg(test)]
+mod reservation_test;
 
 pub use artifact_files::LocalError;
 pub(crate) use artifact_files::{ArtifactFiles, FilePublication, StageOutcome, StagedArtifact};
