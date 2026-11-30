@@ -10,7 +10,7 @@ No external database or object store is required.
 
 | Workload | Interface |
 | --- | --- |
-| Go build outputs | `GOCACHEPROG` through `flywheel cacheprog` |
+| Go build outputs | `GOCACHEPROG` through the standalone `cacheprog` binary |
 | Bazel | HTTP remote action cache and CAS |
 | Go modules | `GOPROXY` |
 | Python packages | Simple Repository API with HTML and JSON negotiation |
@@ -72,7 +72,7 @@ curl --fail --silent --show-error \
 ### Go build cache
 
 ```text
-export GOCACHEPROG='flywheel cacheprog --url http://127.0.0.1:8080/build-cache/http/'
+export GOCACHEPROG='cacheprog --url http://127.0.0.1:8080/build-cache/http/'
 go build ./...
 ```
 

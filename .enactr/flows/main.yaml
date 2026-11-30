@@ -21,7 +21,7 @@ actions:
         command: |
           set -eu
           rustup component add rustfmt
-          cargo fmt --check
+          cargo fmt --all -- --check
 
       - label: Clippy
         key: clippy
@@ -33,7 +33,7 @@ actions:
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
           rustup component add clippy
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   - group: Test, coverage, and build
     actions:
@@ -46,7 +46,7 @@ actions:
           apt-get update
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
-          cargo test --all-targets
+          cargo test --workspace --all-targets
 
       - label: Coverage
         key: coverage
@@ -63,7 +63,7 @@ actions:
           rm -rf /var/lib/apt/lists/*
           rustup component add llvm-tools-preview
           cargo install cargo-llvm-cov --locked
-          cargo llvm-cov --all-targets --lcov --output-path lcov.info
+          cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
 
           curl -Os https://cli.codecov.io/latest/linux/codecov
           chmod +x codecov
@@ -83,4 +83,4 @@ actions:
           apt-get update
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
-          cargo build --release
+          cargo build --workspace --release

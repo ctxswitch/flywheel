@@ -20,6 +20,9 @@ pub(crate) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-requ
 /// Telemetry-only header naming why a request was sent. The shard and routing agent
 /// count speculative prefetch traffic separately from foreground traffic; the header
 /// never changes routing, admission, or the response.
+///
+/// Mirrored in `cacheprog` so the helper stays independent of the server crate;
+/// parity is enforced by `cacheprog_prefetch_headers_match_flywheel_telemetry`.
 pub const REQUEST_PURPOSE_HEADER: &str = "x-flywheel-request-purpose";
 pub const REQUEST_PURPOSE_PREFETCH: &str = "prefetch";
 pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concurrency";

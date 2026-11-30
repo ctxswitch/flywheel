@@ -8,28 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::fmt::MakeWriter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    match &cli.command {
-        // Cacheprog speaks the GOCACHEPROG protocol on stdout. Its diagnostics must
-        // stay on stderr so a log record cannot corrupt the protocol stream.
-        Command::Cacheprog(_) => init_logging(std::io::stderr, cli.debug),
-        Command::Serve(_) | Command::Agent(_) => init_logging(std::io::stdout, cli.debug),
-    }
+    init_logging(cli.debug);
     match cli.command {
         Command::Serve(arguments) => serve(*arguments).await,
-        Command::Cacheprog(arguments) => flywheel::cacheprog::run(arguments).await,
         Command::Agent(arguments) => flywheel::agent::run(arguments).await,
     }
 }
 
-fn init_logging<W>(writer: W, debug: bool)
-where
-    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
-{
+fn init_logging(debug: bool) {
     let mut filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::Level::INFO.into())
         .from_env_lossy();
@@ -49,7 +39,7 @@ where
         .with_current_span(true)
         .with_span_list(false)
         .with_ansi(false)
-        .with_writer(writer)
+        .with_writer(std::io::stdout)
         .init();
 }
 

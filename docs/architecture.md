@@ -315,16 +315,16 @@ serve this degradation contract; ring membership must be monitored separately.
 
 | Area | Primary source |
 | --- | --- |
-| Process wiring and startup | `src/lib.rs`, `src/main.rs` |
-| HTTP API and route classification | `src/transport/http/`, `src/transport/routes.rs` |
-| Cache workflow and maintenance | `src/cache/service.rs` |
-| Capacity accounting | `src/cache/space.rs` |
-| Recency tracking | `src/cache/recent_use.rs` |
-| Transition stripes | `src/cache/stripes.rs` |
-| Artifact filesystem and reservations | `src/storage/local/artifact_files.rs`, `src/storage/local/reservation.rs` |
-| RocksDB schema and transitions | `src/storage/metadata/rocksdb.rs` |
-| Record encoding | `src/storage/records.rs` |
-| Package proxy | `src/proxy/`, `src/transport/http/packages.rs` |
-| Scaled routing agent | `src/agent/` |
-| Go cache helper and session manifest | `src/cacheprog/` |
-| Telemetry and prefetch observation | `src/telemetry.rs` |
+| Process wiring and startup | `crates/flywheel/src/lib.rs`, `crates/flywheel/src/main.rs` |
+| HTTP API and route classification | `crates/flywheel/src/transport/http/`, `crates/flywheel/src/transport/routes.rs` |
+| Cache workflow and maintenance | `crates/flywheel/src/cache/service.rs` |
+| Capacity accounting | `crates/flywheel/src/cache/space.rs` |
+| Recency tracking | `crates/flywheel/src/cache/recent_use.rs` |
+| Transition stripes | `crates/flywheel/src/cache/stripes.rs` |
+| Artifact filesystem and reservations | `crates/flywheel/src/storage/local/artifact_files.rs`, `crates/flywheel/src/storage/local/reservation.rs` |
+| RocksDB schema and transitions | `crates/flywheel/src/storage/metadata/rocksdb.rs` |
+| Record encoding | `crates/flywheel/src/storage/records.rs` |
+| Package proxy | `crates/flywheel/src/proxy/`, `crates/flywheel/src/transport/http/packages.rs` |
+| Scaled routing agent | `crates/flywheel/src/agent/` |
+| Go cache helper and session manifest | `crates/cacheprog/src/` |
+| Telemetry and prefetch observation | `crates/flywheel/src/telemetry.rs` |

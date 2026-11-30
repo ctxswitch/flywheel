@@ -1,4 +1,4 @@
-//! The session manifest: the prefetch vocabulary owned by `flywheel cacheprog`.
+//! The session manifest: the prefetch vocabulary owned by `cacheprog`.
 //!
 //! A manifest remembers which Go actions the previous build with the same session
 //! label used. It is stored server-side under an ordinary build-cache key derived

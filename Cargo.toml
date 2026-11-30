@@ -1,72 +1,33 @@
-[package]
-name = "flywheel"
+[workspace]
+resolver = "3"
+members = [
+    "crates/flywheel",
+    "crates/cacheprog",
+]
+
+[workspace.package]
 version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1.0.100"
-async-compression = { version = "0.4.19", features = ["tokio", "zstd"] }
-async-trait = "0.1.89"
 axum = { version = "0.8.8", features = ["http1", "json", "macros", "tokio"] }
 base64 = "0.22.1"
-bytes = "1.11.0"
 clap = { version = "4.5.53", features = ["derive", "env"] }
-dashmap = "6.1.0"
 futures-util = "0.3.31"
 hex = "0.4.3"
-hickory-resolver = "0.26.1"
-html-escape = "0.2.13"
-http = "1.4.0"
-lol_html = "3.0.0"
-postcard = { version = "1.1.3", features = ["use-std"] }
-prometheus = "0.14.0"
-rand = "0.9.2"
-reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls", "stream", "zstd"] }
-rocksdb = { version = "0.24.0", default-features = false, features = ["snappy"] }
-rustix = { version = "1.0.7", features = ["fs"] }
+reqwest = { version = "0.12.24", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
-thiserror = "2.0.17"
-tokio = { version = "1.48.0", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = { version = "0.7.17", features = ["io", "rt"] }
-tower = { version = "0.5.2", features = ["util"] }
-tower-http = { version = "0.6.11", features = ["request-id", "trace"] }
+tempfile = "3.23.0"
+tokio = "1.48.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt", "json"] }
-ulid = { version = "1.2.1", features = ["serde"] }
-url = "2.5.7"
-
-[dev-dependencies]
-tempfile = "3.23.0"
+ulid = "1.2.1"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-# Integration tests in tests/integration/
-[[test]]
-name = "integration_agent"
-path = "tests/integration/agent.rs"
-
-[[test]]
-name = "integration_build_cache"
-path = "tests/integration/build_cache.rs"
-
-[[test]]
-name = "integration_cli"
-path = "tests/integration/cli.rs"
-
-[[test]]
-name = "integration_local_artifacts"
-path = "tests/integration/local_artifacts.rs"
-
-[[test]]
-name = "integration_maintenance"
-path = "tests/integration/maintenance.rs"
-
-[[test]]
-name = "integration_package_proxies"
-path = "tests/integration/package_proxies.rs"

@@ -3,10 +3,11 @@ mod cacheprog_test;
 #[cfg(test)]
 mod session_test;
 
+pub mod cli;
 pub mod manifest;
 mod session;
 
-use crate::cli::CacheprogArgs;
+use crate::cli::Options;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,20 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use ulid::Ulid;
 
 use session::SessionState;
+
+/// Telemetry-only header naming why a request was sent. The shard and routing agent
+/// count speculative prefetch traffic separately from foreground traffic; the header
+/// never changes routing, admission, or the response.
+///
+/// Mirrored in `flywheel::telemetry` to keep `cacheprog` independent of the server
+/// crate; parity is enforced by `cacheprog_prefetch_headers_match_flywheel_telemetry`.
+pub const REQUEST_PURPOSE_HEADER: &str = "x-flywheel-request-purpose";
+pub const REQUEST_PURPOSE_PREFETCH: &str = "prefetch";
+pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concurrency";
+/// Telemetry-only correlation label attached to prefetch object requests. The
+/// value is the manifest key of the session being prefetched and never affects
+/// routing or cache identity.
+pub const REQUEST_SESSION_HEADER: &str = "x-flywheel-session";
 
 fn go_action_key(action: &str) -> String {
     format!("go-{action}")
@@ -126,10 +141,10 @@ where
     }
 }
 
-pub async fn run(args: CacheprogArgs) -> anyhow::Result<()> {
+pub async fn run(options: Options) -> anyhow::Result<()> {
     let reader = BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
-    run_with_shutdown(args, reader, writer, async {
+    run_with_shutdown(options, reader, writer, async {
         if let Err(error) = tokio::signal::ctrl_c().await {
             tracing::debug!(%error, "shutdown signal failed");
         }
@@ -140,16 +155,16 @@ pub async fn run(args: CacheprogArgs) -> anyhow::Result<()> {
 
 /// The protocol loop over arbitrary IO: `run` binds it to stdio; integration
 /// tests drive it through in-memory pipes.
-pub async fn run_with_io<R, W>(args: CacheprogArgs, reader: R, mut writer: W) -> anyhow::Result<()>
+pub async fn run_with_io<R, W>(options: Options, reader: R, mut writer: W) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    run_with_shutdown(args, reader, &mut writer, std::future::pending()).await
+    run_with_shutdown(options, reader, &mut writer, std::future::pending()).await
 }
 
 async fn run_with_shutdown<R, W, S>(
-    args: CacheprogArgs,
+    options: Options,
     reader: R,
     mut writer: W,
     shutdown: S,
@@ -159,19 +174,19 @@ where
     W: AsyncWrite + Unpin,
     S: Future<Output = ()>,
 {
-    let base = reqwest::Url::parse(&args.url)?;
+    let base = reqwest::Url::parse(&options.url)?;
     anyhow::ensure!(
         base.path().ends_with('/'),
         "cacheprog URL must end with '/'"
     );
-    let directory = cache_directory(args.cache_dir.as_deref(), args.ephemeral_cache).await?;
+    let directory = cache_directory(options.cache_dir.as_deref(), options.ephemeral_cache).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
 
     let session_state = Arc::new(SessionState::default());
     let label = session::session_label(
-        args.session.as_deref(),
+        options.session.as_deref(),
         &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     );
     let manifest_key = manifest::manifest_key(&label);
@@ -182,7 +197,7 @@ where
         base.clone(),
         directory.clone(),
         manifest_key.clone(),
-        args.prefetch_concurrency,
+        options.prefetch_concurrency,
         Arc::clone(&session_state),
     )));
     write_response(
@@ -282,13 +297,13 @@ where
         &session_state,
     )
     .await;
-    if args.ephemeral_cache {
+    if options.ephemeral_cache {
         // Best-effort, like `prune_stale_files`: a cleanup failure after a successful
         // build would otherwise exit non-zero, which Go reports as a cache error.
         let _ = tokio::fs::remove_dir_all(&directory).await;
     } else {
-        let object_max_age =
-            (args.prune_days > 0).then(|| Duration::from_secs(args.prune_days * 24 * 60 * 60));
+        let object_max_age = (options.prune_days > 0)
+            .then(|| Duration::from_secs(options.prune_days * 24 * 60 * 60));
         prune_stale_files(&directory, std::time::SystemTime::now(), object_max_age).await;
     }
     Ok(())

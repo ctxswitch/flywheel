@@ -13,11 +13,8 @@ use super::manifest::{
     MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
 };
 use crate::{
-    clock::{Clock, SystemClock},
-    telemetry::{
-        REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
-        REQUEST_SESSION_HEADER,
-    },
+    REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
+    REQUEST_SESSION_HEADER,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use sha2::{Digest as _, Sha256};
@@ -25,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncWriteExt, sync::watch};
 
@@ -458,7 +455,7 @@ pub(super) async fn finalize(
     }
     let update = async {
         let stored = fetch_manifest(client, base, manifest_key).await?;
-        let merged = merge_manifest(stored, &used, SystemClock.now());
+        let merged = merge_manifest(stored, &used, unix_now());
         super::send_put(client, base, manifest_key, serde_json::to_vec(&merged)?).await
     };
     match tokio::time::timeout(FINALIZE_TIMEOUT, update).await {
@@ -466,4 +463,11 @@ pub(super) async fn finalize(
         Ok(Err(error)) => tracing::debug!(%error, "session manifest update failed"),
         Err(_) => tracing::debug!("session manifest update timed out"),
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }

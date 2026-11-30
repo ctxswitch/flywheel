@@ -28,19 +28,21 @@ fn exposes_agent_command() {
 }
 
 #[test]
-fn exposes_serve_and_cacheprog_commands() {
+fn exposes_serve_command_and_rejects_removed_cacheprog_subcommand() {
     let serve = Cli::try_parse_from(["flywheel", "serve", "--data-dir", "/tmp/flywheel-test"])
         .expect("serve command parses");
     assert!(matches!(serve.command, Command::Serve(_)));
 
-    let cacheprog = Cli::try_parse_from([
-        "flywheel",
-        "cacheprog",
-        "--url",
-        "http://127.0.0.1:9999/build-cache/http/",
-    ])
-    .expect("cacheprog command parses");
-    assert!(matches!(cacheprog.command, Command::Cacheprog(_)));
+    assert!(
+        Cli::try_parse_from([
+            "flywheel",
+            "cacheprog",
+            "--url",
+            "http://127.0.0.1:9999/build-cache/http/",
+        ])
+        .is_err(),
+        "cacheprog is a standalone binary, not a flywheel subcommand"
+    );
 }
 
 /// Every serve flag carries a value distinct from every other flag's, so a field wired

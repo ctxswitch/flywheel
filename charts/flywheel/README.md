@@ -74,7 +74,7 @@ helm upgrade --install flywheel charts/flywheel \
 ```
 
 Configure each sidecar with the chart's SRV name and point its workload at
-`http://127.0.0.1:9080`. This is the required topology for `flywheel cacheprog` prefetch
+`http://127.0.0.1:9080`. This is the required topology for `cacheprog` prefetch
 against replicated shards: the session-manifest GET and each parallel prefetch download
 are ordinary cache requests the sidecar routes to the shard that owns them. See the
 [operations guide](../../docs/operations.md#pod-local-agent-sidecar) for a complete Pod
