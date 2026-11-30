@@ -23,7 +23,7 @@ actions:
         command: |
           set -eu
           rustup component add rustfmt
-          cargo fmt --check
+          cargo fmt --all -- --check
 
       - label: Clippy
         key: clippy
@@ -35,7 +35,7 @@ actions:
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
           rustup component add clippy
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   - group: Tests
     actions:
@@ -48,4 +48,4 @@ actions:
           apt-get update
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
-          cargo test --all-targets
+          cargo test --workspace --all-targets

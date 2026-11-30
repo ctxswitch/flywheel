@@ -3,12 +3,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flywheel::{
-    Flywheel,
-    cacheprog::{manifest::manifest_key, run_with_io},
-    cli::CacheprogArgs,
-    config::Config,
-};
+use cacheprog::{cli::Options as CacheprogOptions, manifest::manifest_key, run_with_io};
+use flywheel::{Flywheel, config::Config, telemetry};
 use futures_util::stream;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -393,7 +389,7 @@ async fn warm_build_costs_one_manifest_get_plus_one_get_per_distinct_output() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let session = "e2e integration/widget linux/amd64";
-    let args = |cache_dir: &std::path::Path| CacheprogArgs {
+    let options = |cache_dir: &std::path::Path| CacheprogOptions {
         url: format!("http://{address}/build-cache/http/"),
         cache_dir: Some(cache_dir.into()),
         ephemeral_cache: false,
@@ -427,7 +423,7 @@ async fn warm_build_costs_one_manifest_get_plus_one_get_per_distinct_output() {
     let build_one_dir = TempDir::new().unwrap();
     let mut output = Vec::new();
     run_with_io(
-        args(build_one_dir.path()),
+        options(build_one_dir.path()),
         BufReader::new(input.as_bytes()),
         &mut output,
     )
@@ -445,7 +441,7 @@ async fn warm_build_costs_one_manifest_get_plus_one_get_per_distinct_output() {
     let (mut input, cache_input) = tokio::io::duplex(64 * 1024);
     let (cache_output, output) = tokio::io::duplex(64 * 1024);
     let cache = tokio::spawn(run_with_io(
-        args(build_two_dir.path()),
+        options(build_two_dir.path()),
         BufReader::new(cache_input),
         cache_output,
     ));
@@ -630,5 +626,25 @@ async fn bazel_cas_validates_hash_while_action_cache_remains_opaque() {
         .await
         .status(),
         StatusCode::OK
+    );
+}
+
+#[test]
+fn cacheprog_prefetch_headers_match_flywheel_telemetry() {
+    assert_eq!(
+        cacheprog::REQUEST_PURPOSE_HEADER,
+        telemetry::REQUEST_PURPOSE_HEADER
+    );
+    assert_eq!(
+        cacheprog::REQUEST_PURPOSE_PREFETCH,
+        telemetry::REQUEST_PURPOSE_PREFETCH
+    );
+    assert_eq!(
+        cacheprog::REQUEST_PREFETCH_CONCURRENCY_HEADER,
+        telemetry::REQUEST_PREFETCH_CONCURRENCY_HEADER
+    );
+    assert_eq!(
+        cacheprog::REQUEST_SESSION_HEADER,
+        telemetry::REQUEST_SESSION_HEADER
     );
 }

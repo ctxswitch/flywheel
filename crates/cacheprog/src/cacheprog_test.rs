@@ -3,7 +3,7 @@ use super::{
     manifest::{MANIFEST_MAX_AGE_SECONDS, MANIFEST_VERSION, Manifest, ManifestEntry, manifest_key},
     read_protocol_line, run_with_io, run_with_shutdown, session,
 };
-use crate::cli::CacheprogArgs;
+use crate::cli::{Cli, Options};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -11,6 +11,7 @@ use axum::{
     response::IntoResponse,
     routing::get as route_get,
 };
+use clap::Parser;
 use sha2::Digest as _;
 use std::{
     collections::HashMap,
@@ -36,8 +37,8 @@ async fn serve(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (address, task)
 }
 
-fn args(url: String, cache_dir: &std::path::Path) -> CacheprogArgs {
-    CacheprogArgs {
+fn args(url: String, cache_dir: &std::path::Path) -> Options {
+    Options {
         url,
         cache_dir: Some(cache_dir.into()),
         ephemeral_cache: false,
@@ -1070,4 +1071,55 @@ async fn prefetch_requests_are_bounded_by_distinct_outputs() {
             .join(hex::encode(sha2::Sha256::digest(body)));
         assert_eq!(&tokio::fs::read(&path).await.unwrap(), body);
     }
+}
+
+#[test]
+fn cli_parses_standalone_flags_and_defaults() {
+    let parsed = Cli::try_parse_from([
+        "cacheprog",
+        "--debug",
+        "--url",
+        "http://127.0.0.1:9999/build-cache/http/",
+    ])
+    .expect("cacheprog CLI parses");
+    assert!(parsed.debug);
+    assert_eq!(
+        parsed.options.url,
+        "http://127.0.0.1:9999/build-cache/http/"
+    );
+    assert_eq!(parsed.options.cache_dir, None);
+    assert!(!parsed.options.ephemeral_cache);
+    assert_eq!(parsed.options.session, None);
+    assert_eq!(parsed.options.prune_days, 14);
+    assert_eq!(parsed.options.prefetch_concurrency, 8);
+
+    let custom = Cli::try_parse_from([
+        "cacheprog",
+        "--url",
+        "http://127.0.0.1:9080/build-cache/http/",
+        "--cache-dir",
+        "/var/cache/flywheel",
+        "--ephemeral-cache",
+        "--session",
+        "ci-linux-amd64",
+        "--prune-days",
+        "0",
+        "--prefetch-concurrency",
+        "4",
+    ])
+    .expect("custom flags parse");
+    assert!(!custom.debug);
+    assert_eq!(
+        custom.options.cache_dir.as_deref(),
+        Some(std::path::Path::new("/var/cache/flywheel"))
+    );
+    assert!(custom.options.ephemeral_cache);
+    assert_eq!(custom.options.session.as_deref(), Some("ci-linux-amd64"));
+    assert_eq!(custom.options.prune_days, 0);
+    assert_eq!(custom.options.prefetch_concurrency, 4);
+
+    assert!(
+        Cli::try_parse_from(["cacheprog"]).is_err(),
+        "the build-cache URL is required"
+    );
 }

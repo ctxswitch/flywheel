@@ -4,6 +4,7 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DESTDIR ?=
 RELEASE_BINARY ?= target/release/flywheel
+CACHEPROG_RELEASE_BINARY ?= target/release/cacheprog
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -20,18 +21,19 @@ endif
 
 .PHONY: build release install check fmt fmt-check lint test ci clean help
 
-build: ## Build the development binary.
-	$(CARGO) build
+build: ## Build the development binaries.
+	$(CARGO) build --workspace
 
-release: ## Build the optimized production binary from the locked dependency graph.
-	$(CARGO) build --release --locked
+release: ## Build the optimized production binaries from the locked dependency graph.
+	$(CARGO) build --workspace --release --locked
 
-install: release ## Install the production binary (PREFIX=/usr/local by default).
+install: release ## Install the production binaries (PREFIX=/usr/local by default).
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
 	$(INSTALL) -m 0755 "$(RELEASE_BINARY)" "$(DESTDIR)$(BINDIR)/flywheel"
+	$(INSTALL) -m 0755 "$(CACHEPROG_RELEASE_BINARY)" "$(DESTDIR)$(BINDIR)/cacheprog"
 
 check: ## Type-check all targets without producing binaries.
-	$(CARGO) check --all-targets
+	$(CARGO) check --workspace --all-targets
 
 fmt: ## Format Rust sources.
 	$(CARGO) fmt --all
@@ -40,10 +42,10 @@ fmt-check: ## Verify Rust formatting without changing files.
 	$(CARGO) fmt --all -- --check
 
 lint: ## Run Clippy and reject every warning.
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 test: ## Run the hermetic test suite.
-	$(CARGO) test
+	$(CARGO) test --workspace
 
 ci: fmt-check lint test ## Run every CI quality gate.
 

@@ -1,7 +1,6 @@
 pub mod agent;
 pub mod artifact;
 pub mod cache;
-pub mod cacheprog;
 pub mod cli;
 pub mod clock;
 pub mod config;

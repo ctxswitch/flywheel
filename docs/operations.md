@@ -36,7 +36,7 @@ RUST_LOG=info flywheel serve \
 ```
 
 The server and agent write structured JSON logs to stdout at `info` level by default.
-`RUST_LOG` overrides the filter. The `cacheprog` subcommand's diagnostics are all at
+`RUST_LOG` overrides the filter. The standalone `cacheprog` binary's diagnostics are all at
 `debug` and go to stderr because stdout carries its protocol with the Go tool. Its
 per-session prefetch summary includes advertised, local, attempted, downloaded, and missed
 objects, bytes, duration, and peak download concurrency.
@@ -58,13 +58,14 @@ The request ID is returned in the response. An agent preserves it while forwardi
 selected ring member, so both processes can be queried with the same value. Access logs do not
 include authorization headers, query strings, or response bodies. Server failures emit an
 additional `error`-level record. The default `info` level
-retains startup, shutdown, maintenance reclamation, ring changes,
-and cacheprog's aggregate prefetch result without emitting records for every cache object.
+retains startup, shutdown, maintenance reclamation, and ring changes
+without emitting records for every cache object.
 
-Pass `--debug` to enable Flywheel debug events and per-request completion logs. For finer
-filtering, use `RUST_LOG=warn` to retain only failures or a directive such as
-`RUST_LOG=flywheel=debug,tower_http=debug`. Collect stdout through the process supervisor or
-container runtime. Collect cacheprog's stderr separately when troubleshooting the helper.
+Pass `--debug` to enable debug events (and per-request completion logs on `flywheel`). For finer
+filtering, use `RUST_LOG=warn` to retain only failures, `RUST_LOG=flywheel=debug,tower_http=debug`
+for the server or agent, or `RUST_LOG=cacheprog=debug` for the helper. Collect stdout through the
+process supervisor or container runtime. Collect cacheprog's stderr separately when troubleshooting
+the helper.
 Flywheel does not rotate or retain log files.
 
 The listener is bound only after the metadata store and artifact root open and startup
@@ -209,7 +210,7 @@ client, not the deployment model for the service as a whole.
 | Arbitrary content-addressed data | Raw artifacts and references | HTTP `GET`, `HEAD`, `PUT`, and `DELETE` |
 | Any tool with an HTTP key/value cache | Generic build cache | Base URL ending in `/build-cache/http/` |
 | Bazel | HTTP remote cache | `--remote_cache=.../build-cache/bazel` |
-| Go build outputs | Generic build cache through `flywheel cacheprog` | `GOCACHEPROG` |
+| Go build outputs | Generic build cache through standalone `cacheprog` | `GOCACHEPROG` |
 | Go modules | Go module proxy | `GOPROXY` |
 | Python packages | HTML and JSON Simple Repository API | `PIP_INDEX_URL` or pip's `index-url` |
 | npm packages | Install metadata and tarballs | `NPM_CONFIG_REGISTRY` or `.npmrc` |
@@ -412,10 +413,13 @@ Requests` with `Retry-After: 1`.
 
 ## Go build cache with `cacheprog`
 
-`flywheel cacheprog` adapts Go's `GOCACHEPROG` protocol to the generic HTTP cache:
+`cacheprog` is a standalone binary that adapts Go's `GOCACHEPROG` protocol to the generic HTTP
+cache. In the `ctxsh/flywheel` container image it is built as a fully static musl binary at
+`/usr/local/bin/cacheprog`, with no glibc dependency, so it can be copied into Alpine,
+distroless, or `scratch` build pods via an init container:
 
 ```text
-GOCACHEPROG='flywheel cacheprog --url http://127.0.0.1:8080/build-cache/http/'
+GOCACHEPROG='cacheprog --url http://127.0.0.1:8080/build-cache/http/'
 ```
 
 | Flag | Environment variable | Behavior |
@@ -487,7 +491,7 @@ spec:
       env:
         - name: GOCACHEPROG
           value: >-
-            flywheel cacheprog
+            cacheprog
             --url http://127.0.0.1:9080/build-cache/http/
             --cache-dir /var/cache/flywheel
             --session ci-linux-amd64
@@ -815,7 +819,7 @@ corruption.
 
 A pod-local agent removes the extra Service hop and gives each build Pod its own connection
 pools and ring view. It is still only a router: the current agent does not contain an L1
-artifact cache. `flywheel cacheprog` keeps its verified local objects in the build
+artifact cache. `cacheprog` keeps its verified local objects in the build
 container's configured cache directory.
 
 The pod-local agent is the required topology for `cacheprog` prefetch against replicated
@@ -844,6 +848,22 @@ metadata:
 spec:
   automountServiceAccountToken: false
   initContainers:
+    - name: inject-cacheprog
+      image: ctxsh/flywheel@sha256:<image-digest>
+      command: ["cp", "/usr/local/bin/cacheprog", "/flywheel-bin/cacheprog"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: cacheprog-bin
+          mountPath: /flywheel-bin
     - name: flywheel-agent
       image: ctxsh/flywheel@sha256:<image-digest>
       args: ["agent"]
@@ -905,22 +925,29 @@ spec:
           mountPath: /tmp
   containers:
     - name: build
-      # This image must contain the flywheel binary as well as the Go toolchain.
+      # Any Go build image (including Alpine or scratch): cacheprog is injected
+      # as a static binary by the inject-cacheprog init container above.
       image: example/build-image@sha256:<image-digest>
       env:
         - name: GOCACHEPROG
           value: >-
-            flywheel cacheprog
+            /flywheel-bin/cacheprog
             --url http://127.0.0.1:9080/build-cache/http/
             --cache-dir /var/cache
             --session ci-linux-amd64
       volumeMounts:
+        - name: cacheprog-bin
+          mountPath: /flywheel-bin
+          readOnly: true
         - name: cacheprog
           mountPath: /var/cache
   volumes:
     - name: agent-tmp
       emptyDir:
         sizeLimit: 64Mi
+    - name: cacheprog-bin
+      emptyDir:
+        sizeLimit: 32Mi
     - name: cacheprog
       emptyDir:
         sizeLimit: 20Gi
