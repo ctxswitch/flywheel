@@ -8,9 +8,20 @@ concurrency: 1
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_HOME: /cache/cargo
+  CARGO_TARGET_DIR: /cache/target
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_TEST_THREADS: "2"
 
 agents:
   queue: default
+
+resources:
+  build:
+    cpu: "2"
+    memory: 6Gi
 
 actions:
   - group: Static checks
@@ -26,6 +37,7 @@ actions:
       - label: Clippy
         key: clippy
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 30m
         command: |
           set -eu
@@ -40,6 +52,7 @@ actions:
       - label: Test
         key: test
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 40m
         command: |
           set -eu
@@ -51,6 +64,7 @@ actions:
       - label: Coverage
         key: coverage
         uses: rust:1.94-bookworm
+        resources: build
         depends_on: [test]
         timeout: 60m
         secrets:
@@ -62,7 +76,8 @@ actions:
           apt-get install --yes --no-install-recommends curl libclang-dev
           rm -rf /var/lib/apt/lists/*
           rustup component add llvm-tools-preview
-          cargo install cargo-llvm-cov --locked
+          export PATH="${CARGO_HOME}/bin:${PATH}"
+          command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
           cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
 
           curl -Os https://cli.codecov.io/latest/linux/codecov
@@ -77,6 +92,7 @@ actions:
       - label: Release build
         key: build
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 40m
         command: |
           set -eu

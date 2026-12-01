@@ -10,9 +10,20 @@ concurrency: 10
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_HOME: /cache/cargo
+  CARGO_TARGET_DIR: /cache/target
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_TEST_THREADS: "2"
 
 agents:
   queue: default
+
+resources:
+  build:
+    cpu: "2"
+    memory: 6Gi
 
 actions:
   - group: Static checks
@@ -28,6 +39,7 @@ actions:
       - label: Clippy
         key: clippy
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 30m
         command: |
           set -eu
@@ -42,6 +54,7 @@ actions:
       - label: Test
         key: test
         uses: rust:1.94-bookworm
+        resources: build
         timeout: 40m
         command: |
           set -eu

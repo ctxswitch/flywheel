@@ -1,4 +1,4 @@
-use super::{ArtifactFiles, FilePublication, StageOutcome};
+use super::{ArtifactFiles, FilePublication, LocalError, StageOutcome};
 use crate::{
     artifact::{ArtifactId, Digest, StoredEncoding},
     storage::{local::Reserver, metadata::Durability},
@@ -230,11 +230,8 @@ async fn dropping_a_zero_length_stage_removes_its_temporary_file() {
     assert_eq!(accounting.committed(), 0);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn failed_deletion_conservatively_commits_capacity() {
-    use std::os::unix::fs::PermissionsExt;
-
+async fn digest_mismatch_on_publish_removes_temporary_file_and_releases_capacity() {
     let directory = TempDir::new().unwrap();
     let files = ArtifactFiles::open(directory.path(), 4).await.unwrap();
     let accounting = Arc::new(Accounting::new(4));
@@ -252,23 +249,16 @@ async fn failed_deletion_conservatively_commits_capacity() {
     else {
         panic!("staging should fit");
     };
-    let temporary = directory.path().join("tmp");
-    tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o500))
-        .await
-        .unwrap();
 
     let wrong_artifact = artifact(b"different");
     let failed = files
         .publish(wrong_artifact, staged, Durability::BestEffort)
         .await;
 
-    tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700))
-        .await
-        .unwrap();
-    assert!(failed.is_err());
+    assert!(matches!(failed, Err(LocalError::DigestMismatch)));
     assert_eq!(accounting.reserved(), 0);
-    assert_eq!(accounting.committed(), 4);
-    assert_eq!(temporary_file_count(directory.path()), 1);
+    assert_eq!(accounting.committed(), 0);
+    assert_eq!(temporary_file_count(directory.path()), 0);
 }
 
 #[tokio::test]

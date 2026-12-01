@@ -126,13 +126,21 @@ impl Reservation {
     /// Settles a failed operation before returning to its caller. Successful deletion
     /// of the temporary file and `NotFound` release the capacity, while deletion
     /// failure or a published file commits it until refresh.
-    pub(crate) async fn discard(mut self) {
+    pub(crate) async fn discard(self) {
+        self.discard_with(tokio::fs::remove_file).await;
+    }
+
+    pub(super) async fn discard_with<F, Fut>(mut self, remove: F)
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
         let state = std::mem::replace(&mut self.state, ReservationState::Vacant);
         let settlement = self.settlement();
         match state {
             ReservationState::Vacant => settlement.release(),
             ReservationState::Temporary(path) => {
-                settle_removal(tokio::fs::remove_file(path).await, settlement);
+                settle_removal(remove(path).await, settlement);
             }
             ReservationState::Published => settlement.commit(),
         }
