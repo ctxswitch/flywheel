@@ -8,8 +8,8 @@ concurrency: 1
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_HOME: /cache/cargo
-  CARGO_TARGET_DIR: /cache/target
+  CARGO_HOME: "{{ cache.workspace }}/cargo"
+  CARGO_TARGET_DIR: "{{ cache.repo }}/target"
   CARGO_BUILD_JOBS: "2"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -80,7 +80,12 @@ actions:
           command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
           cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
 
-          curl -Os https://cli.codecov.io/latest/linux/codecov
+          case "$(uname -m)" in
+            aarch64|arm64) codecov_platform=linux-arm64 ;;
+            x86_64|amd64) codecov_platform=linux ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL -o codecov "https://cli.codecov.io/latest/${codecov_platform}/codecov"
           chmod +x codecov
           ./codecov --verbose upload-process \
             --disable-search \
