@@ -42,14 +42,17 @@ cd flywheel
 make build
 ```
 
-The debug binary is written to `target/debug/flywheel`. Build the optimized binary from the
-locked dependency graph with:
+The debug binaries are written to `target/debug/flywheel` and `target/debug/cacheprog`. Build the
+optimized binaries from the locked dependency graph with:
 
 ```text
 make release
 ```
 
-The release binary is written to `target/release/flywheel`.
+The release binaries are written to `target/release/flywheel` and `target/release/cacheprog`.
+`cacheprog` is a standalone crate (`crates/cacheprog`) with no RocksDB or C++ dependency; the
+container image builds it as a fully static musl binary at `/usr/local/bin/cacheprog` so it can be
+injected into Alpine, distroless, or `scratch` build pods.
 
 ## Run locally
 

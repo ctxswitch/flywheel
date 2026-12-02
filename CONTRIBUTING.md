@@ -11,7 +11,7 @@ must remain able to recover from misses, disk loss, and shard replacement.
   architectural refactor. Small fixes can go directly to a pull request.
 - Report vulnerabilities through the private process in [SECURITY.md](SECURITY.md), not a public
   issue.
-- Read [CONTEXT.md](CONTEXT.md) before changing channel behavior and
+- Read [CONTEXT.md](CONTEXT.md) for domain invariants and
   [docs/architecture.md](docs/architecture.md) before changing storage, publication, routing, or
   recovery semantics.
 
@@ -52,7 +52,7 @@ action.
 | Rust behavior | Focused unit or integration test and `make ci` |
 | HTTP contract | Integration coverage for status, headers, and body behavior |
 | Storage or recovery | Restart, cleanup, and failure-path coverage |
-| Package proxy | Upstream fixture plus cache-hit and route-form coverage |
+| Package proxy | Upstream fixture plus cache-hit and link-rewriting coverage |
 | Helm chart | `helm lint charts/flywheel --strict` and review of affected manifests |
 | Documentation only | Link and command review; run formatting checks when code snippets change |
 

@@ -249,6 +249,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cacheprog"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "clap",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.67"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -623,6 +644,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "cacheprog",
  "clap",
  "dashmap",
  "futures-util",
@@ -640,7 +662,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subtle",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

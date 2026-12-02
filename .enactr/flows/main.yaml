@@ -8,24 +8,36 @@ concurrency: 1
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_HOME: "{{ cache.workspace }}/cargo"
+  CARGO_TARGET_DIR: "{{ cache.repo }}/target"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_TEST_THREADS: "2"
 
 agents:
   queue: default
+
+resources:
+  build:
+    cpu: "2"
+    memory: 6Gi
 
 actions:
   - group: Static checks
     actions:
       - label: Format
         key: fmt
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
         command: |
           set -eu
           rustup component add rustfmt
-          cargo fmt --check
+          cargo fmt --all -- --check
 
       - label: Clippy
         key: clippy
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
+        resources: build
         timeout: 30m
         command: |
           set -eu
@@ -33,24 +45,26 @@ actions:
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
           rustup component add clippy
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   - group: Test, coverage, and build
     actions:
       - label: Test
         key: test
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
+        resources: build
         timeout: 40m
         command: |
           set -eu
           apt-get update
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
-          cargo test --all-targets
+          cargo test --workspace --all-targets
 
       - label: Coverage
         key: coverage
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
+        resources: build
         depends_on: [test]
         timeout: 60m
         secrets:
@@ -62,10 +76,16 @@ actions:
           apt-get install --yes --no-install-recommends curl libclang-dev
           rm -rf /var/lib/apt/lists/*
           rustup component add llvm-tools-preview
-          cargo install cargo-llvm-cov --locked
-          cargo llvm-cov --all-targets --lcov --output-path lcov.info
+          export PATH="${CARGO_HOME}/bin:${PATH}"
+          command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
+          cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
 
-          curl -Os https://cli.codecov.io/latest/linux/codecov
+          case "$(uname -m)" in
+            aarch64|arm64) codecov_platform=linux-arm64 ;;
+            x86_64|amd64) codecov_platform=linux ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL -o codecov "https://cli.codecov.io/latest/${codecov_platform}/codecov"
           chmod +x codecov
           ./codecov --verbose upload-process \
             --disable-search \
@@ -76,11 +96,12 @@ actions:
 
       - label: Release build
         key: build
-        image: rust:1.94-bookworm
+        uses: rust:1.94-bookworm
+        resources: build
         timeout: 40m
         command: |
           set -eu
           apt-get update
           apt-get install --yes --no-install-recommends libclang-dev
           rm -rf /var/lib/apt/lists/*
-          cargo build --release
+          cargo build --workspace --release
