@@ -1,7 +1,5 @@
 # Flywheel
 
-[![Main](https://github.com/ctxswitch/flywheel/actions/workflows/main.yaml/badge.svg)](https://github.com/ctxswitch/flywheel/actions/workflows/main.yaml)
-
 Flywheel is a disk-backed build cache and package proxy for CI workloads. It stores build
 outputs and downloaded dependencies on local disk using an embedded RocksDB metadata store.
 No external database or object store is required.
@@ -157,7 +155,7 @@ make release
 ```
 
 `make ci` checks formatting, runs Clippy with warnings denied, and executes the test suite.
-Pull requests and pushes to `main` run the same gates in GitHub Actions.
+Pull requests and pushes to `main` run the same gates in Enactr.
 
 See [BUILDING.md](BUILDING.md) for platform prerequisites and troubleshooting. Contributions are
 welcome under the process in [CONTRIBUTING.md](CONTRIBUTING.md).
