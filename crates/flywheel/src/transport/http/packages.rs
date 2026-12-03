@@ -5,7 +5,7 @@ use super::{
 use crate::{
     proxy::{Protocol, ProxyError, ProxyOutcome, Transform},
     transport::{
-        header_str,
+        joined_header,
         routes::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
     },
 };
@@ -59,8 +59,8 @@ pub(super) async fn python_simple_root(
 }
 
 async fn fetch_python_simple(state: &Arc<AppState>, path: &str, headers: &HeaderMap) -> Response {
-    let accept = header_str(headers, header::ACCEPT);
-    let Some(transform) = Transform::python_simple(path, accept) else {
+    let accept = joined_header(headers, header::ACCEPT);
+    let Some(transform) = Transform::python_simple(path, accept.as_deref()) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
     fetch(state, Protocol::Python, path, transform).await
@@ -89,8 +89,8 @@ pub(super) async fn npm(
     if let Some(encoded) = path.path.strip_prefix(NPM_TARBALL_SUBPATH) {
         return fetch_encoded(&state, Protocol::Npm, encoded, "").await;
     }
-    let accept = header_str(&headers, header::ACCEPT);
-    let Some(transform) = Transform::npm_metadata(accept) else {
+    let accept = joined_header(&headers, header::ACCEPT);
+    let Some(transform) = Transform::npm_metadata(accept.as_deref()) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
     fetch(&state, Protocol::Npm, &path.path, transform).await
