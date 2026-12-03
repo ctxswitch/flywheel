@@ -10,15 +10,12 @@ mod service_test;
 #[cfg(test)]
 mod space_test;
 
-pub use crate::artifact::StoredEncoding;
-pub use crate::storage::{
-    metadata::{Durability, MetadataError, ReferenceRecord},
-    records::RecordError,
-};
-pub(crate) use service::CacheDependencies;
-pub use service::{
-    Admission, CacheError, CacheService, LocatedArtifact, Publication, PublicationOutcome,
+pub(crate) use crate::artifact::StoredEncoding;
+pub(crate) use crate::storage::metadata::Durability;
+pub use service::CacheError;
+pub(crate) use service::{
+    Admission, CacheDependencies, CachePolicy, CacheService, LocatedArtifact, PublicationOutcome,
     PublicationTarget, PublishRequest, ReferenceBinding,
 };
-pub(crate) use space::Mode;
-pub use space::{FreeSpace, SpaceLedger, SpacePolicy, SpaceSnapshot, StatvfsFreeSpace};
+pub use space::FreeSpace;
+pub(crate) use space::{Mode, SpaceLedger, SpacePolicy, StatvfsFreeSpace};

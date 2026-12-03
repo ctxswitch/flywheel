@@ -1,13 +1,4 @@
-use crate::{
-    cache::SpaceSnapshot,
-    transport::{header_str, header_string},
-};
-use axum::{
-    body::Body,
-    response::{IntoResponse, Response},
-};
-use futures_util::StreamExt;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header};
+use http::{HeaderMap, StatusCode};
 use prometheus::{
     Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
     Registry, TextEncoder, core::Collector,
@@ -16,9 +7,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tower_http::request_id::{MakeRequestId, RequestId};
-
-pub(crate) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Telemetry-only header naming why a request was sent. The shard and routing agent
 /// count speculative prefetch traffic separately from foreground traffic; the header
@@ -34,38 +22,7 @@ pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concu
 /// routing or cache identity.
 pub const REQUEST_SESSION_HEADER: &str = "x-flywheel-session";
 
-pub(crate) fn request_id(headers: &HeaderMap) -> &str {
-    header_str(headers, &REQUEST_ID_HEADER).unwrap_or("invalid")
-}
-
-pub(crate) fn metrics_response(encoded: prometheus::Result<Vec<u8>>) -> Response {
-    match encoded {
-        Ok(body) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)
-            .body(Body::from(body))
-            .expect("static Prometheus response is valid"),
-        Err(error) => {
-            tracing::error!(%error, "Prometheus metrics encoding failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct MakeRequestUlid;
-
-impl MakeRequestId for MakeRequestUlid {
-    fn make_request_id<B>(&mut self, _request: &Request<B>) -> Option<RequestId> {
-        let value = ulid::Ulid::new()
-            .to_string()
-            .parse::<HeaderValue>()
-            .expect("canonical ULID is a valid header value");
-        Some(RequestId::new(value))
-    }
-}
-
-pub struct Metrics {
+pub(crate) struct Metrics {
     registry: Registry,
     requests: IntCounter,
     http_request_duration: HistogramVec,
@@ -296,15 +253,14 @@ impl Metrics {
         self.foreground_rejections.inc();
     }
 
-    pub fn record_space(&self, space: SpaceSnapshot) {
-        self.free_observed_bytes
-            .set(saturating_i64(space.free_observed));
-        self.reserved_bytes.set(saturating_i64(space.reserved));
+    pub(crate) fn record_space(&self, free_observed: u64, reserved: u64, committed_since: u64) {
+        self.free_observed_bytes.set(saturating_i64(free_observed));
+        self.reserved_bytes.set(saturating_i64(reserved));
         self.committed_since_bytes
-            .set(saturating_i64(space.committed_since));
+            .set(saturating_i64(committed_since));
     }
 
-    pub fn encode(&self) -> prometheus::Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> prometheus::Result<Vec<u8>> {
         encode_registry(&self.registry)
     }
 }
@@ -399,8 +355,13 @@ impl<R: PrefetchRecorder> PrefetchObservation<R> {
             .get(REQUEST_PURPOSE_HEADER)
             .is_some_and(|value| value.as_bytes() == REQUEST_PURPOSE_PREFETCH.as_bytes());
         prefetch.then(|| {
-            let session = header_string(headers, REQUEST_SESSION_HEADER);
-            let configured_concurrency = header_str(headers, REQUEST_PREFETCH_CONCURRENCY_HEADER)
+            let session = headers
+                .get(REQUEST_SESSION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let configured_concurrency = headers
+                .get(REQUEST_PREFETCH_CONCURRENCY_HEADER)
+                .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<usize>().ok());
             Self::start(recorder, route, session, configured_concurrency)
         })
@@ -432,18 +393,18 @@ impl<R: PrefetchRecorder> PrefetchObservation<R> {
         }
     }
 
-    fn record_response(&mut self, status: u16, outcome: PrefetchOutcome) {
+    pub(crate) fn record_response(&mut self, status: u16, outcome: PrefetchOutcome) {
         self.status = status;
         self.recorder.prefetch_outcome(outcome);
     }
 
-    fn add_bytes(&mut self, bytes: usize) {
+    pub(crate) fn add_bytes(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_add(bytes as u64);
     }
 
     /// Records successful exhaustion without triggering `unused_assignments` in the
     /// stream's terminal arm; `Drop` observes the completed state.
-    fn complete(&mut self) {
+    pub(crate) fn complete(&mut self) {
         self.completed = true;
     }
 }
@@ -464,39 +425,6 @@ impl<R: PrefetchRecorder> Drop for PrefetchObservation<R> {
             "prefetch request finished"
         );
     }
-}
-
-/// Wraps a prefetch response body so the observation follows the bytes the client
-/// actually receives. The observation lives in the stream state and is dropped with
-/// it, whether the stream ends or the client goes away.
-pub(crate) fn observe_prefetch_body<R>(
-    response: Response,
-    mut observation: PrefetchObservation<R>,
-    outcome: PrefetchOutcome,
-) -> Response
-where
-    R: PrefetchRecorder + Send + Sync + 'static,
-{
-    observation.record_response(response.status().as_u16(), outcome);
-    let (parts, body) = response.into_parts();
-    let stream = Box::pin(body.into_data_stream());
-    let observed = futures_util::stream::unfold(
-        (stream, observation),
-        |(mut stream, mut observation)| async move {
-            match stream.next().await {
-                Some(Ok(bytes)) => {
-                    observation.add_bytes(bytes.len());
-                    Some((Ok(bytes), (stream, observation)))
-                }
-                Some(Err(error)) => Some((Err(error), (stream, observation))),
-                None => {
-                    observation.complete();
-                    None
-                }
-            }
-        },
-    );
-    Response::from_parts(parts, Body::from_stream(observed))
 }
 
 pub(crate) fn encode_registry(registry: &Registry) -> prometheus::Result<Vec<u8>> {

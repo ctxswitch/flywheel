@@ -1,6 +1,6 @@
 use super::{
-    CacheDependencies, CacheService, Durability, FreeSpace, PublicationTarget, PublishRequest,
-    SpaceLedger, SpacePolicy, StoredEncoding,
+    CacheDependencies, CachePolicy, CacheService, Durability, FreeSpace, PublicationTarget,
+    PublishRequest, SpaceLedger, SpacePolicy, StoredEncoding,
 };
 use crate::{
     artifact::{ArtifactId, Digest},
@@ -41,15 +41,17 @@ async fn open_service(directory: &TempDir) -> CacheService {
     CacheService::new(CacheDependencies {
         metadata,
         files,
-        max_upload_bytes: 1024 * 1024,
-        expiry_seconds: 3600,
+        policy: CachePolicy {
+            max_upload_bytes: 1024 * 1024,
+            expiry_seconds: 3600,
+            bloom_bits: 1024,
+            reclaim_candidate_limit: 64,
+            reclaim_byte_limit: 1024 * 1024,
+            orphan_scan_limit: 64,
+        },
         space,
         clock: Arc::new(SystemClock),
         metrics: Arc::new(Metrics::new(16).unwrap()),
-        bloom_bits: 1024,
-        reclaim_candidate_limit: 64,
-        reclaim_byte_limit: 1024 * 1024,
-        orphan_scan_limit: 64,
     })
 }
 

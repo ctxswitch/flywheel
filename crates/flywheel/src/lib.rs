@@ -1,20 +1,18 @@
 pub mod agent;
-pub mod artifact;
+mod artifact;
 pub mod cache;
 pub mod cli;
 pub mod clock;
 pub mod config;
-pub mod proxy;
-pub mod reference;
+mod proxy;
+mod reference;
 #[cfg(test)]
 mod reference_test;
 mod storage;
 pub mod telemetry;
-pub mod transport;
+mod transport;
 
-use cache::{
-    CacheDependencies, CacheService, FreeSpace, SpaceLedger, SpacePolicy, StatvfsFreeSpace,
-};
+use cache::{CacheDependencies, CacheService, FreeSpace, SpaceLedger, StatvfsFreeSpace};
 use clock::{Clock, SystemClock};
 use config::Config;
 use proxy::ProxyService;
@@ -61,26 +59,14 @@ impl Flywheel {
         )
         .await?;
         let metrics = Arc::new(Metrics::new(config.foreground_concurrency)?);
-        let space = Arc::new(SpaceLedger::new(
-            free_space,
-            SpacePolicy {
-                low_watermark: config.low_watermark_bytes,
-                high_watermark: config.high_watermark_bytes,
-                emergency_headroom: config.emergency_headroom_bytes,
-            },
-        ));
+        let space = Arc::new(SpaceLedger::new(free_space, config.space_policy()));
         let cache = Arc::new(CacheService::new(CacheDependencies {
             metadata,
             files,
-            max_upload_bytes: config.max_upload_bytes,
-            expiry_seconds: config.expiry_seconds,
+            policy: config.cache_policy(),
             space,
             clock: Arc::clone(&clock),
             metrics: Arc::clone(&metrics),
-            bloom_bits: config.bloom_bits,
-            reclaim_candidate_limit: config.reclaim_candidate_limit,
-            reclaim_byte_limit: config.reclaim_byte_limit,
-            orphan_scan_limit: config.orphan_scan_limit,
         }));
         cache.reconcile().await?;
         let proxy = Arc::new(ProxyService::new(
