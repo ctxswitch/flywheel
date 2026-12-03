@@ -5,6 +5,7 @@ use crate::{
     cache::space::SpaceLedger,
     cache::stripes::Stripes,
     clock::Clock,
+    reference::ReferenceKey,
     storage::{
         local::{ArtifactFiles, FilePublication, LocalError, StageOutcome, StagedArtifact},
         metadata::{Durability, Evicted, MetadataError, ReferenceRecord, RocksMetadata},
@@ -51,15 +52,15 @@ pub struct LocatedArtifact {
 }
 
 pub struct ReferenceBinding {
-    pub name: String,
+    pub key: ReferenceKey,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
 }
 
 impl ReferenceBinding {
-    pub fn new(name: String) -> Self {
+    pub fn new(key: ReferenceKey) -> Self {
         Self {
-            name,
+            key,
             etag: None,
             last_modified: None,
         }
@@ -102,7 +103,7 @@ pub enum Admission<S> {
 /// The metadata a staged body commits alongside its final rename.
 struct Commit {
     content_type: Option<String>,
-    reference: Option<(String, ReferenceRecord)>,
+    reference: Option<(ReferenceKey, ReferenceRecord)>,
     durability: Durability,
 }
 
@@ -177,7 +178,7 @@ impl CacheService {
                 let artifact = ArtifactId::from_digest(staged.digest);
                 let reference = reference.map(|binding| {
                     (
-                        binding.name,
+                        binding.key,
                         ReferenceRecord {
                             artifact,
                             updated_at: self.clock.now(),
@@ -227,7 +228,7 @@ impl CacheService {
 
     pub async fn bind_reference(
         &self,
-        reference: String,
+        reference: ReferenceKey,
         artifact: ArtifactId,
     ) -> Result<(), CacheError> {
         self.bind_reference_with_validators(reference, artifact, None, None, Durability::Durable)
@@ -236,7 +237,7 @@ impl CacheService {
 
     pub(crate) async fn bind_reference_with_validators(
         &self,
-        reference: String,
+        reference: ReferenceKey,
         artifact: ArtifactId,
         etag: Option<String>,
         last_modified: Option<String>,
@@ -259,12 +260,12 @@ impl CacheService {
 
     pub async fn resolve_reference(
         &self,
-        reference: &str,
+        reference: &ReferenceKey,
     ) -> Result<Option<ReferenceRecord>, CacheError> {
         Ok(self.metadata.reference(reference).await?)
     }
 
-    pub async fn delete_reference(&self, reference: &str) -> Result<(), CacheError> {
+    pub async fn delete_reference(&self, reference: &ReferenceKey) -> Result<(), CacheError> {
         self.metadata.delete_reference(reference).await?;
         Ok(())
     }
