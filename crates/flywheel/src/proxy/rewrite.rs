@@ -1,4 +1,5 @@
 use super::ProxyError;
+use crate::transport::routes::{NPM_TARBALL_PREFIX, PYTHON_FILES_PREFIX, PYTHON_SIMPLE_PREFIX};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use html_escape::decode_html_entities;
@@ -6,13 +7,6 @@ use lol_html::{RewriteStrSettings, element, rewrite_str};
 use serde_json::Value;
 use std::collections::HashSet;
 use url::{Origin, Url};
-
-/// Shared route prefixes emitted by metadata rewriters and matched by HTTP handlers.
-pub(crate) const PYTHON_SIMPLE_PREFIX: &str = "/proxy/python/simple";
-pub(crate) const PYTHON_FILES_PREFIX: &str = "/proxy/python/files";
-pub(crate) const NPM_TARBALL_SUBPATH: &str = "-/tarball/";
-pub(crate) const NPM_TARBALL_PREFIX: &str = "/proxy/npm/-/tarball";
-pub(crate) const CARGO_CRATES_PREFIX: &str = "/proxy/cargo/crates";
 
 pub(super) fn rewrite_python_html(
     upstream: &Url,

@@ -1,5 +1,5 @@
 mod negotiate;
-pub(crate) mod rewrite;
+mod rewrite;
 mod upstream;
 
 #[cfg(test)]
