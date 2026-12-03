@@ -1,14 +1,17 @@
-use crate::config::{
-    Config, DEFAULT_BLOOM_BITS, DEFAULT_CARGO_CRATE_UPSTREAM, DEFAULT_CARGO_INDEX_UPSTREAM,
-    DEFAULT_EMERGENCY_HEADROOM_BYTES, DEFAULT_EXPIRY_SECONDS, DEFAULT_FOREGROUND_CONCURRENCY,
-    DEFAULT_GO_UPSTREAM, DEFAULT_HIGH_WATERMARK_BYTES, DEFAULT_LOW_WATERMARK_BYTES,
-    DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_NPM_UPSTREAM, DEFAULT_ORPHAN_SCAN_LIMIT,
-    DEFAULT_PROXY_CONCURRENCY, DEFAULT_PROXY_REVALIDATION_SECONDS, DEFAULT_PYTHON_UPSTREAM,
-    DEFAULT_RECLAIM_BYTE_LIMIT, DEFAULT_RECLAIM_CANDIDATE_LIMIT, DEFAULT_RESERVATION_EXTENT_BYTES,
-    DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+use crate::{
+    agent::AgentOptions,
+    config::{
+        Config, DEFAULT_BLOOM_BITS, DEFAULT_CARGO_CRATE_UPSTREAM, DEFAULT_CARGO_INDEX_UPSTREAM,
+        DEFAULT_EMERGENCY_HEADROOM_BYTES, DEFAULT_EXPIRY_SECONDS, DEFAULT_FOREGROUND_CONCURRENCY,
+        DEFAULT_GO_UPSTREAM, DEFAULT_HIGH_WATERMARK_BYTES, DEFAULT_LOW_WATERMARK_BYTES,
+        DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_NPM_UPSTREAM, DEFAULT_ORPHAN_SCAN_LIMIT,
+        DEFAULT_PROXY_CONCURRENCY, DEFAULT_PROXY_REVALIDATION_SECONDS, DEFAULT_PYTHON_UPSTREAM,
+        DEFAULT_RECLAIM_BYTE_LIMIT, DEFAULT_RECLAIM_CANDIDATE_LIMIT,
+        DEFAULT_RESERVATION_EXTENT_BYTES, DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+    },
 };
 use clap::{Args, Parser, Subcommand};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -155,4 +158,19 @@ pub struct AgentArgs {
     /// as long as they keep making progress.
     #[arg(long, env = "FLYWHEEL_AGENT_DEADLINE", default_value_t = 60)]
     pub deadline: u64,
+}
+
+impl AgentArgs {
+    /// Names every `AgentOptions` field explicitly so additions fail to compile here
+    /// instead of silently inheriting a default.
+    pub fn options(self) -> AgentOptions {
+        AgentOptions {
+            srv: self.srv,
+            refresh_max: Duration::from_secs(self.refresh_max),
+            failure_limit: self.failure_limit,
+            retry_timeout: Duration::from_secs(self.retry_timeout),
+            connect_timeout: Duration::from_secs(self.connect_timeout),
+            deadline: Duration::from_secs(self.deadline),
+        }
+    }
 }
