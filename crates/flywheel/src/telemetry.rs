@@ -1,4 +1,7 @@
-use crate::cache::SpaceSnapshot;
+use crate::{
+    cache::SpaceSnapshot,
+    transport::{header_str, header_string},
+};
 use axum::{
     body::Body,
     response::{IntoResponse, Response},
@@ -32,10 +35,7 @@ pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concu
 pub const REQUEST_SESSION_HEADER: &str = "x-flywheel-session";
 
 pub(crate) fn request_id(headers: &HeaderMap) -> &str {
-    headers
-        .get(&REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("invalid")
+    header_str(headers, &REQUEST_ID_HEADER).unwrap_or("invalid")
 }
 
 pub(crate) fn metrics_response(encoded: prometheus::Result<Vec<u8>>) -> Response {
@@ -399,13 +399,8 @@ impl<R: PrefetchRecorder> PrefetchObservation<R> {
             .get(REQUEST_PURPOSE_HEADER)
             .is_some_and(|value| value.as_bytes() == REQUEST_PURPOSE_PREFETCH.as_bytes());
         prefetch.then(|| {
-            let session = headers
-                .get(REQUEST_SESSION_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let configured_concurrency = headers
-                .get(REQUEST_PREFETCH_CONCURRENCY_HEADER)
-                .and_then(|value| value.to_str().ok())
+            let session = header_string(headers, REQUEST_SESSION_HEADER);
+            let configured_concurrency = header_str(headers, REQUEST_PREFETCH_CONCURRENCY_HEADER)
                 .and_then(|value| value.parse::<usize>().ok());
             Self::start(recorder, route, session, configured_concurrency)
         })
