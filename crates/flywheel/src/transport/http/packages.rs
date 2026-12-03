@@ -1,4 +1,7 @@
-use super::{AppState, acquire_foreground, artifacts::serve_located_artifact, busy_response};
+use super::{
+    AppState, ForegroundPermit, acquire_foreground, artifacts::serve_located_artifact,
+    body_with_permit, busy_response,
+};
 use crate::proxy::{
     Protocol, ProxyError, ProxyOutcome, Transform,
     rewrite::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
@@ -131,8 +134,11 @@ async fn fetch(
     path: &str,
     transform: Transform,
 ) -> Response {
+    let Some(permit) = acquire_foreground(state) else {
+        return busy_response();
+    };
     match state.proxy.fetch(protocol, path, transform).await {
-        Ok(outcome) => outcome_response(state, outcome).await,
+        Ok(outcome) => outcome_response(outcome, permit).await,
         Err(error) => proxy_failure(error),
     }
 }
@@ -143,22 +149,22 @@ async fn fetch_encoded(
     encoded: &str,
     suffix: &str,
 ) -> Response {
+    let Some(permit) = acquire_foreground(state) else {
+        return busy_response();
+    };
     match state
         .proxy
         .fetch_encoded_url(protocol, encoded, suffix)
         .await
     {
-        Ok(outcome) => outcome_response(state, outcome).await,
+        Ok(outcome) => outcome_response(outcome, permit).await,
         Err(error) => proxy_failure(error),
     }
 }
 
-async fn outcome_response(state: &Arc<AppState>, outcome: ProxyOutcome) -> Response {
+async fn outcome_response(outcome: ProxyOutcome, permit: ForegroundPermit) -> Response {
     match outcome {
         ProxyOutcome::Artifact(located) => {
-            let Some(permit) = acquire_foreground(state) else {
-                return busy_response();
-            };
             serve_located_artifact(located, &HeaderMap::new(), false, permit).await
         }
         ProxyOutcome::Upstream {
@@ -170,7 +176,7 @@ async fn outcome_response(state: &Arc<AppState>, outcome: ProxyOutcome) -> Respo
             status,
             body,
             content_type,
-        } => upstream_response(status, content_type, Body::from_stream(body)),
+        } => upstream_response(status, content_type, body_with_permit(body, permit)),
     }
 }
 
