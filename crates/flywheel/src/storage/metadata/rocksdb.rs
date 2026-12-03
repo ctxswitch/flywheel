@@ -1,6 +1,7 @@
 use super::{Candidate, Durability, Evicted, MetadataError, ReferenceRecord};
 use crate::{
     artifact::{ArtifactId, ArtifactMetadata, Digest},
+    reference::ReferenceKey,
     storage::records::{decode_record, encode_record},
 };
 use rocksdb::{ColumnFamilyDescriptor, DB, IteratorMode, Options, WriteBatch, WriteOptions};
@@ -75,7 +76,7 @@ impl RocksMetadata {
         &self,
         artifact: ArtifactId,
         metadata: ArtifactMetadata,
-        reference: Option<(String, ReferenceRecord)>,
+        reference: Option<(ReferenceKey, ReferenceRecord)>,
         durability: Durability,
     ) -> Result<bool, MetadataError> {
         let database = Arc::clone(&self.database);
@@ -99,8 +100,12 @@ impl RocksMetadata {
                     b"",
                 );
             }
-            if let Some((name, record)) = reference {
-                batch.put_cf(&references, name.as_bytes(), encode_record(&record)?);
+            if let Some((reference, record)) = reference {
+                batch.put_cf(
+                    &references,
+                    reference.encode().as_bytes(),
+                    encode_record(&record)?,
+                );
             }
             write(&database, batch, durability)?;
             Ok(!exists)
@@ -146,7 +151,7 @@ impl RocksMetadata {
 
     pub(crate) async fn bind_reference(
         &self,
-        reference: String,
+        reference: ReferenceKey,
         record: ReferenceRecord,
         durability: Durability,
     ) -> Result<(), MetadataError> {
@@ -158,7 +163,11 @@ impl RocksMetadata {
             // different shard behind the routing agent). Resolving a dangling
             // reference is an ordinary cache miss.
             let mut batch = WriteBatch::default();
-            batch.put_cf(&references, reference.as_bytes(), encode_record(&record)?);
+            batch.put_cf(
+                &references,
+                reference.encode().as_bytes(),
+                encode_record(&record)?,
+            );
             write(&database, batch, durability)
         })
         .await
@@ -166,10 +175,10 @@ impl RocksMetadata {
 
     pub(crate) async fn reference(
         &self,
-        reference: &str,
+        reference: &ReferenceKey,
     ) -> Result<Option<ReferenceRecord>, MetadataError> {
         let database = Arc::clone(&self.database);
-        let key = reference.as_bytes().to_vec();
+        let key = reference.encode().into_bytes();
         blocking(move || {
             let family = database.cf_handle(REFERENCES).ok_or_else(missing_cf)?;
             database
@@ -181,9 +190,12 @@ impl RocksMetadata {
         .await
     }
 
-    pub(crate) async fn delete_reference(&self, reference: &str) -> Result<(), MetadataError> {
+    pub(crate) async fn delete_reference(
+        &self,
+        reference: &ReferenceKey,
+    ) -> Result<(), MetadataError> {
         let database = Arc::clone(&self.database);
-        let key = reference.as_bytes().to_vec();
+        let key = reference.encode().into_bytes();
         blocking(move || {
             let references = database.cf_handle(REFERENCES).ok_or_else(missing_cf)?;
             let mut batch = WriteBatch::default();

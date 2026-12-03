@@ -6,7 +6,7 @@ use super::{
 use crate::{
     artifact::ArtifactId,
     cache::{Durability, PublicationTarget, PublishRequest, ReferenceBinding, StoredEncoding},
-    reference::Reference,
+    reference::{Reference, ReferenceKey},
     transport::content_length,
 };
 use axum::{
@@ -28,10 +28,6 @@ pub(super) struct HashPath {
     hash: String,
 }
 
-fn build_reference(kind: &str, key: &str) -> String {
-    format!("build:{kind}:{key}")
-}
-
 pub(super) async fn put_http(
     State(state): State<Arc<AppState>>,
     Path(path): Path<KeyPath>,
@@ -41,7 +37,7 @@ pub(super) async fn put_http(
     if !Reference::is_valid(&path.key) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    publish_reference_cache(&state, build_reference("http", &path.key), &headers, body).await
+    publish_reference_cache(&state, ReferenceKey::BuildHttp(path.key), &headers, body).await
 }
 
 pub(super) async fn get_http(
@@ -52,7 +48,7 @@ pub(super) async fn get_http(
 ) -> Response {
     serve_reference_artifact(
         &state,
-        build_reference("http", &path.key),
+        ReferenceKey::BuildHttp(path.key),
         &headers,
         method == Method::HEAD,
     )
@@ -102,7 +98,7 @@ pub(super) async fn put_bazel_ac(
     }
     publish_reference_cache(
         &state,
-        build_reference("bazel-ac", &path.hash),
+        ReferenceKey::BuildBazelAc(path.hash),
         &headers,
         body,
     )
@@ -120,7 +116,7 @@ pub(super) async fn get_bazel_ac(
     // HTTP build-cache read does.
     serve_reference_artifact(
         &state,
-        build_reference("bazel-ac", &path.hash),
+        ReferenceKey::BuildBazelAc(path.hash),
         &headers,
         method == Method::HEAD,
     )
@@ -129,7 +125,7 @@ pub(super) async fn get_bazel_ac(
 
 async fn publish_reference_cache(
     state: &Arc<AppState>,
-    reference: String,
+    reference: ReferenceKey,
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
@@ -158,7 +154,7 @@ async fn publish_reference_cache(
 
 async fn serve_reference_artifact(
     state: &Arc<AppState>,
-    reference: String,
+    reference: ReferenceKey,
     headers: &HeaderMap,
     head: bool,
 ) -> Response {

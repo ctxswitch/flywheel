@@ -12,6 +12,7 @@ use crate::{
     },
     clock::Clock,
     config::Config,
+    reference::ReferenceKey,
     storage::metadata::ReferenceRecord,
 };
 use bytes::Bytes;
@@ -118,7 +119,7 @@ pub struct ProxyService {
 }
 
 struct MetadataPublication {
-    reference: String,
+    reference: ReferenceKey,
     content_type: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -183,7 +184,7 @@ impl ProxyService {
             return Ok(outcome);
         }
 
-        let key = reference.clone();
+        let key = reference.encode();
         let lock = Arc::clone(
             self.requests
                 .entry(key.clone())
@@ -245,7 +246,7 @@ impl ProxyService {
                     .publish_or_reject(PublishRequest {
                         target: PublicationTarget::ContentAddressed {
                             reference: Some(ReferenceBinding {
-                                name: reference,
+                                key: reference,
                                 etag,
                                 last_modified,
                             }),
@@ -331,7 +332,7 @@ impl ProxyService {
     /// reclaimed, leaves nothing to answer with.
     async fn revalidated(
         &self,
-        reference: String,
+        reference: ReferenceKey,
         current: Option<ReferenceRecord>,
     ) -> Result<ProxyOutcome, ProxyError> {
         let record = current.ok_or_else(|| {
@@ -403,7 +404,7 @@ impl ProxyService {
             .publish(PublishRequest {
                 target: PublicationTarget::ContentAddressed {
                     reference: Some(ReferenceBinding {
-                        name: reference,
+                        key: reference,
                         etag,
                         last_modified,
                     }),
@@ -431,7 +432,7 @@ fn proxy_reference(
     url: &Url,
     variant: &str,
     policy_fingerprint: Option<&[u8; 32]>,
-) -> String {
+) -> ReferenceKey {
     let protocol = match protocol {
         Protocol::Go => "go",
         Protocol::Python => "python",
@@ -447,7 +448,10 @@ fn proxy_reference(
     if let Some(fingerprint) = policy_fingerprint {
         digest.update(fingerprint);
     }
-    format!("proxy:{protocol}:{}", hex::encode(digest.finalize()))
+    ReferenceKey::Proxy {
+        protocol,
+        digest: hex::encode(digest.finalize()),
+    }
 }
 
 /// Removes a proxy coalescing entry once this is the last request referencing it, keeping
