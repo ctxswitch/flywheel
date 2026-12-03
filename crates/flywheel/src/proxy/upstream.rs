@@ -18,29 +18,34 @@ const PYTHON_DOWNLOAD_ORIGINS: &[&str] = &["https://files.pythonhosted.org"];
 
 pub(super) struct UpstreamClient {
     client: reqwest::Client,
-    bases: UpstreamBases,
-    allowed: AllowedOrigins,
+    upstreams: ProtocolUpstreams,
 }
 
-struct UpstreamBases {
-    go: Url,
-    python: Url,
-    npm: Url,
-    cargo_index: Url,
-    cargo_crate: Url,
+/// Base URL and allowed-origin policy for one package protocol.
+struct ProtocolUpstream {
+    base: Url,
+    policy: OriginPolicy,
 }
 
-/// The origins each protocol may fetch from: the configured upstream's own origin,
-/// any protocol-specific public download origins, and every operator-supplied entry
-/// from `proxy_allowed_origins`. Origins derived from configuration are trusted even
-/// when they resolve to private addresses (internal mirrors are a supported
-/// deployment); every other origin is denied.
-struct AllowedOrigins {
-    go: OriginPolicy,
-    python: OriginPolicy,
-    npm: OriginPolicy,
-    cargo_index: OriginPolicy,
-    cargo_crate: OriginPolicy,
+impl ProtocolUpstream {
+    fn new(base: &str, shared: &[Origin], defaults: &[&str]) -> anyhow::Result<Self> {
+        let base = Url::parse(base)?;
+        let policy = OriginPolicy::new(&base, shared, defaults)?;
+        Ok(Self { base, policy })
+    }
+}
+
+/// Per-protocol upstream configuration: base URL plus the origins that protocol may
+/// fetch from (its own configured origin, protocol-specific public download origins,
+/// and operator-supplied `proxy_allowed_origins`). Origins derived from configuration
+/// are trusted even when they resolve to private addresses (internal mirrors are a
+/// supported deployment); every other origin is denied.
+struct ProtocolUpstreams {
+    go: ProtocolUpstream,
+    python: ProtocolUpstream,
+    npm: ProtocolUpstream,
+    cargo_index: ProtocolUpstream,
+    cargo_crate: ProtocolUpstream,
 }
 
 struct OriginPolicy {
@@ -72,8 +77,8 @@ impl OriginPolicy {
     }
 }
 
-impl AllowedOrigins {
-    fn for_protocol(&self, protocol: Protocol) -> &OriginPolicy {
+impl ProtocolUpstreams {
+    fn for_protocol(&self, protocol: Protocol) -> &ProtocolUpstream {
         match protocol {
             Protocol::Go => &self.go,
             Protocol::Python => &self.python,
@@ -94,38 +99,31 @@ impl UpstreamClient {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("flywheel/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let bases = UpstreamBases {
-            go: Url::parse(&config.go_upstream)?,
-            python: Url::parse(&config.python_upstream)?,
-            npm: Url::parse(&config.npm_upstream)?,
-            cargo_index: Url::parse(&config.cargo_index_upstream)?,
-            cargo_crate: Url::parse(&config.cargo_crate_upstream)?,
-        };
         let shared = config
             .proxy_allowed_origins
             .iter()
             .map(|entry| Ok(Url::parse(entry)?.origin()))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let allowed = AllowedOrigins {
-            go: OriginPolicy::new(&bases.go, &shared, &[])?,
-            python: OriginPolicy::new(&bases.python, &shared, PYTHON_DOWNLOAD_ORIGINS)?,
-            npm: OriginPolicy::new(&bases.npm, &shared, &[])?,
-            cargo_index: OriginPolicy::new(&bases.cargo_index, &shared, &[])?,
-            cargo_crate: OriginPolicy::new(&bases.cargo_crate, &shared, &[])?,
+        let upstreams = ProtocolUpstreams {
+            go: ProtocolUpstream::new(&config.go_upstream, &shared, &[])?,
+            python: ProtocolUpstream::new(
+                &config.python_upstream,
+                &shared,
+                PYTHON_DOWNLOAD_ORIGINS,
+            )?,
+            npm: ProtocolUpstream::new(&config.npm_upstream, &shared, &[])?,
+            cargo_index: ProtocolUpstream::new(&config.cargo_index_upstream, &shared, &[])?,
+            cargo_crate: ProtocolUpstream::new(&config.cargo_crate_upstream, &shared, &[])?,
         };
-        Ok(Self {
-            client,
-            bases,
-            allowed,
-        })
+        Ok(Self { client, upstreams })
     }
 
     pub(super) fn allowed_origins(&self, protocol: Protocol) -> &HashSet<Origin> {
-        &self.allowed.for_protocol(protocol).origins
+        &self.upstreams.for_protocol(protocol).policy.origins
     }
 
     pub(super) fn policy_fingerprint(&self, protocol: Protocol) -> &[u8; 32] {
-        &self.allowed.for_protocol(protocol).fingerprint
+        &self.upstreams.for_protocol(protocol).policy.fingerprint
     }
 
     /// Refuses any URL whose origin is not allowlisted for the protocol. Non-http(s)
@@ -140,13 +138,7 @@ impl UpstreamClient {
     }
 
     pub(super) fn resolve(&self, protocol: Protocol, path: &str) -> Result<Url, ProxyError> {
-        let base = match protocol {
-            Protocol::Go => &self.bases.go,
-            Protocol::Python => &self.bases.python,
-            Protocol::Npm => &self.bases.npm,
-            Protocol::CargoIndex => &self.bases.cargo_index,
-            Protocol::CargoCrate => &self.bases.cargo_crate,
-        };
+        let base = &self.upstreams.for_protocol(protocol).base;
         // `join` replaces the base entirely when the path is itself an absolute URL,
         // so the joined result must pass the same origin check as any other target.
         let url = base.join(path).map_err(ProxyError::Url)?;
