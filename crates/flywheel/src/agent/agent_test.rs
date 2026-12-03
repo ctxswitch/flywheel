@@ -53,6 +53,11 @@ fn proxy_routes_key_on_protocol_and_canonical_remainder() {
     let cargo = classify(&Method::GET, "/proxy/cargo/index/config.json");
     assert_eq!(cargo.kind, "cargo");
     assert_eq!(cargo.id, "index/config.json");
+    let py_bare = classify(&Method::GET, "/proxy/python/simple");
+    let py_slash = classify(&Method::GET, "/proxy/python/simple/");
+    assert_eq!(py_bare, py_slash);
+    assert_eq!(py_bare.kind, "python");
+    assert_eq!(py_bare.id, "simple");
 }
 
 #[test]
