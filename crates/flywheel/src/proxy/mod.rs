@@ -14,6 +14,7 @@ use crate::{
     config::Config,
     reference::ReferenceKey,
     storage::metadata::ReferenceRecord,
+    transport::{content_length, header_string},
 };
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -24,7 +25,7 @@ use rewrite::{rewrite_npm, rewrite_python_html, rewrite_python_json};
 use sha2::{Digest as _, Sha256};
 use std::{convert::Infallible, hash::Hash, pin::Pin, sync::Arc};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
-use upstream::{UpstreamClient, content_length, header_string};
+use upstream::UpstreamClient;
 use url::Url;
 
 /// A borrowed-through upstream body: the response stream handed straight to the client
@@ -211,9 +212,9 @@ impl ProxyService {
         }
 
         let status = response.status();
-        let content_type = header_string(response.headers().get(header::CONTENT_TYPE));
-        let etag = header_string(response.headers().get(header::ETAG));
-        let last_modified = header_string(response.headers().get(header::LAST_MODIFIED));
+        let content_type = header_string(response.headers(), header::CONTENT_TYPE);
+        let etag = header_string(response.headers(), header::ETAG);
+        let last_modified = header_string(response.headers(), header::LAST_MODIFIED);
         if !status.is_success() {
             return Ok(ProxyOutcome::Upstream {
                 status,

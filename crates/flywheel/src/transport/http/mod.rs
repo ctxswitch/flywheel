@@ -10,7 +10,7 @@ use crate::{
         Metrics, PrefetchObservation, PrefetchOutcome, metrics_response, observe_prefetch_body,
         request_id,
     },
-    transport::{routes::classify_route, with_http_tracing},
+    transport::{header_string, routes::classify_route, with_http_tracing},
 };
 use axum::{
     Router,
@@ -239,10 +239,7 @@ pub(super) fn cache_write_failure_with_bypass(
 }
 
 pub(super) fn content_type(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+    header_string(headers, header::CONTENT_TYPE)
 }
 
 fn insufficient_storage() -> Response {
