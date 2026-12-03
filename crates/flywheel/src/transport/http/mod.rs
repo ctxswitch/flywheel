@@ -7,7 +7,8 @@ use crate::{
     cache::{CacheError, CacheService},
     proxy::ProxyService,
     telemetry::{
-        Metrics, PrefetchObservation, metrics_response, observe_prefetch_body, request_id,
+        Metrics, PrefetchObservation, PrefetchOutcome, metrics_response, observe_prefetch_body,
+        request_id,
     },
     transport::{routes::classify_route, with_http_tracing},
 };
@@ -198,7 +199,10 @@ async fn count_request(
         response_headers_duration,
     );
     match observation {
-        Some(observation) => observe_prefetch_body(response, observation),
+        Some(observation) => {
+            let outcome = PrefetchOutcome::from_status(response.status());
+            observe_prefetch_body(response, observation, outcome)
+        }
         None => response,
     }
 }
