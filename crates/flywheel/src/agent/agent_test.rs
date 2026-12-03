@@ -1,5 +1,6 @@
-use super::{RouteClass, classify};
+use super::{AgentOptions, RouteClass, classify};
 use axum::http::Method;
+use std::time::Duration;
 
 const DIGEST: &str = "0f7fe6f9a72d9298a0295e64c400b485b0a4118bcdcd7d100e9d9c1a1ea115c5";
 
@@ -68,4 +69,29 @@ fn unrecognized_paths_fall_back_to_the_full_path_key() {
     assert_eq!(routed.class, RouteClass::Passthrough);
     let bare_proxy = classify(&Method::GET, "/proxy/go");
     assert_eq!(bare_proxy.kind, "path");
+}
+
+#[test]
+fn agent_options_validate_rejects_zero_bounds_and_blank_srv() {
+    let valid = AgentOptions {
+        srv: "_flywheel._tcp.shards.svc".to_owned(),
+        refresh_max: Duration::from_secs(30),
+        failure_limit: 1,
+        retry_timeout: Duration::from_secs(30),
+        connect_timeout: Duration::from_secs(5),
+        deadline: Duration::from_secs(60),
+    };
+    assert!(valid.validate().is_ok());
+
+    let mut blank_srv = valid.clone();
+    blank_srv.srv = "  ".to_owned();
+    assert!(blank_srv.validate().is_err());
+
+    let mut zero_failure = valid.clone();
+    zero_failure.failure_limit = 0;
+    assert!(zero_failure.validate().is_err());
+
+    let mut zero_deadline = valid;
+    zero_deadline.deadline = Duration::ZERO;
+    assert!(zero_deadline.validate().is_err());
 }
