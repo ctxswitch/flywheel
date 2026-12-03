@@ -6,11 +6,11 @@ mod references;
 use crate::{
     cache::{CacheError, CacheService},
     proxy::ProxyService,
-    telemetry::{
-        Metrics, PrefetchObservation, PrefetchOutcome, metrics_response, observe_prefetch_body,
-        request_id,
+    telemetry::{Metrics, PrefetchObservation, PrefetchOutcome},
+    transport::{
+        header_string, metrics_response, observe_prefetch_body, request_id, routes::classify_route,
+        with_http_tracing,
     },
-    transport::{header_string, routes::classify_route, with_http_tracing},
 };
 use axum::{
     Router,

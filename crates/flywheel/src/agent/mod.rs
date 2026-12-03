@@ -20,10 +20,9 @@ mod ring_test;
 
 use crate::{
     clock::Clock,
-    telemetry::{
-        PrefetchObservation, PrefetchOutcome, metrics_response, observe_prefetch_body, request_id,
-    },
+    telemetry::{PrefetchObservation, PrefetchOutcome},
     transport::{
+        metrics_response, observe_prefetch_body, request_id,
         routes::{RouteClass, classify_route},
         shutdown_signal, with_http_tracing,
     },

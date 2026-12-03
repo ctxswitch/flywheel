@@ -1,19 +1,91 @@
-pub mod http;
+pub(crate) mod http;
 pub(crate) mod routes;
 
-use crate::telemetry::{MakeRequestUlid, REQUEST_ID_HEADER};
+use crate::telemetry::{PrefetchObservation, PrefetchOutcome, PrefetchRecorder};
 use ::http::{
-    HeaderMap,
+    HeaderMap, HeaderName, HeaderValue, Request as HttpRequest, StatusCode,
     header::{self, AsHeaderName},
 };
-use axum::{Router, extract::Request};
+use axum::{
+    Router,
+    body::Body,
+    extract::Request,
+    response::{IntoResponse, Response},
+};
+use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower_http::{
     LatencyUnit,
-    request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
+    request_id::{MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer},
     trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer},
 };
+
+pub(crate) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+pub(crate) fn request_id(headers: &HeaderMap) -> &str {
+    header_str(headers, &REQUEST_ID_HEADER).unwrap_or("invalid")
+}
+
+pub(crate) fn metrics_response(encoded: prometheus::Result<Vec<u8>>) -> Response {
+    match encoded {
+        Ok(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)
+            .body(Body::from(body))
+            .expect("static Prometheus response is valid"),
+        Err(error) => {
+            tracing::error!(%error, "Prometheus metrics encoding failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct MakeRequestUlid;
+
+impl MakeRequestId for MakeRequestUlid {
+    fn make_request_id<B>(&mut self, _request: &HttpRequest<B>) -> Option<RequestId> {
+        let value = ulid::Ulid::new()
+            .to_string()
+            .parse::<HeaderValue>()
+            .expect("canonical ULID is a valid header value");
+        Some(RequestId::new(value))
+    }
+}
+
+/// Wraps a prefetch response body so the observation follows the bytes the client
+/// actually receives. The observation lives in the stream state and is dropped with
+/// it, whether the stream ends or the client goes away.
+pub(crate) fn observe_prefetch_body<R>(
+    response: Response,
+    mut observation: PrefetchObservation<R>,
+    outcome: PrefetchOutcome,
+) -> Response
+where
+    R: PrefetchRecorder + Send + Sync + 'static,
+{
+    observation.record_response(response.status().as_u16(), outcome);
+    let (parts, body) = response.into_parts();
+    let stream = Box::pin(body.into_data_stream());
+    let observed = futures_util::stream::unfold(
+        (stream, observation),
+        |(mut stream, mut observation)| async move {
+            match stream.next().await {
+                Some(Ok(bytes)) => {
+                    observation.add_bytes(bytes.len());
+                    Some((Ok(bytes), (stream, observation)))
+                }
+                Some(Err(error)) => Some((Err(error), (stream, observation))),
+                None => {
+                    observation.complete();
+                    None
+                }
+            }
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(observed))
+}
 
 /// Returns a header's UTF-8/ASCII string value when present and valid.
 pub(crate) fn header_str(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
