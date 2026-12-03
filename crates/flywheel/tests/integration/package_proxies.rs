@@ -1311,3 +1311,57 @@ async fn passthrough_stream_holds_proxy_and_foreground_permits_until_drained() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn cold_package_fetch_does_not_count_as_cache_hit() {
+    let upstream = Router::new().route(
+        "/go/example.com/metric/@v/v1.0.0.zip",
+        get(|| async { "zip-payload" }),
+    );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    let cold = call(app.clone(), "/proxy/go/example.com/metric/@v/v1.0.0.zip").await;
+    assert_eq!(cold.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(cold.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+
+    let metrics_after_cold = String::from_utf8(
+        to_bytes(call(app.clone(), "/metrics").await.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_after_cold.contains("flywheel_artifact_hits_total 0\n"),
+        "cold fetch should not count as a hit:\n{metrics_after_cold}"
+    );
+
+    let warm = call(app.clone(), "/proxy/go/example.com/metric/@v/v1.0.0.zip").await;
+    assert_eq!(warm.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(warm.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+
+    let metrics_after_warm = String::from_utf8(
+        to_bytes(call(app, "/metrics").await.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_after_warm.contains("flywheel_artifact_hits_total 1\n"),
+        "warm fetch should count as one hit:\n{metrics_after_warm}"
+    );
+
+    server.abort();
+}
