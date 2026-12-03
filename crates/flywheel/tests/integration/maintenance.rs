@@ -409,3 +409,96 @@ async fn duplicate_publication_does_not_spend_capacity_twice() {
         StatusCode::CREATED
     );
 }
+
+// A multi-pass pressure burst must not rotate recency on every pass; rotating once per
+// scheduled tick preserves warm heat for surviving artifacts once Normal mode resumes.
+#[tokio::test]
+async fn pressure_burst_preserves_recency_of_surviving_hot_artifact() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct ScriptedFreeSpace(Mutex<VecDeque<u64>>);
+    impl FreeSpace for ScriptedFreeSpace {
+        fn free_bytes(&self) -> Option<u64> {
+            let mut queue = self.0.lock().unwrap();
+            if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().copied()
+            }
+        }
+    }
+
+    let directory = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000));
+    // Startup sees ample space; passes 1 & 2 of the burst see 0 (Reclaiming); pass 3
+    // recovers above the high watermark (Normal).
+    let space = Arc::new(ScriptedFreeSpace(Mutex::new(VecDeque::from([
+        1 << 40,
+        0,
+        0,
+        1 << 40,
+    ]))));
+    let mut config = spacious(&directory, 10);
+    config.reclaim_byte_limit = 8;
+    let flywheel = Flywheel::open_with_space(config, clock.clone(), space)
+        .await
+        .unwrap();
+    let app = flywheel.router();
+
+    let (_, old1) = artifact(b"11111111");
+    let (_, old2) = artifact(b"22222222");
+    let (_, hot) = artifact(b"33333333");
+    for (time, path, body) in [
+        (1_000, &old1, "11111111"),
+        (1_001, &old2, "22222222"),
+        (1_002, &hot, "33333333"),
+    ] {
+        clock.set(time);
+        assert_eq!(
+            status(
+                app.clone(),
+                Request::put(path).body(Body::from(body)).unwrap()
+            )
+            .await,
+            StatusCode::CREATED
+        );
+    }
+
+    // Mark `hot` as recently used before the burst.
+    clock.set(1_005);
+    assert_eq!(
+        status(app.clone(), Request::get(&hot).body(Body::empty()).unwrap()).await,
+        StatusCode::OK
+    );
+
+    // Run a 3-pass burst: evicts old1 (pass 1) and old2 (pass 2), recovers on pass 3.
+    flywheel
+        .run_maintenance_burst(&tokio_util::sync::CancellationToken::new())
+        .await;
+    assert_eq!(
+        status(
+            app.clone(),
+            Request::get(&old1).body(Body::empty()).unwrap()
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status(
+            app.clone(),
+            Request::get(&old2).body(Body::empty()).unwrap()
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Now advance past `hot`'s deadline; its recency mark must still be alive so
+    // Normal maintenance requeues it instead of evicting it.
+    clock.set(1_020);
+    assert_eq!(flywheel.run_maintenance_once().await.unwrap(), 0);
+    assert_eq!(
+        status(app, Request::get(&hot).body(Body::empty()).unwrap()).await,
+        StatusCode::OK
+    );
+}
