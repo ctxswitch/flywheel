@@ -6,8 +6,9 @@ mod artifact_files_test;
 #[cfg(test)]
 mod reservation_test;
 
-pub use artifact_files::LocalError;
-pub(crate) use artifact_files::{ArtifactFiles, FilePublication, StageOutcome, StagedArtifact};
+pub(crate) use artifact_files::{
+    ArtifactFiles, FilePublication, LocalError, StageOutcome, StagedArtifact,
+};
 
 /// Disk-space accounting used by staging. Implemented by the cache's space ledger so
 /// staging can reserve capacity before consuming it and release or commit it after.
