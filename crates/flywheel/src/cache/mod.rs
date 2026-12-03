@@ -6,6 +6,8 @@ mod stripes;
 #[cfg(test)]
 mod recent_use_test;
 #[cfg(test)]
+mod service_test;
+#[cfg(test)]
 mod space_test;
 
 pub use crate::artifact::StoredEncoding;

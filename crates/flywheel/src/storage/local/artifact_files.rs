@@ -297,7 +297,21 @@ impl ArtifactFiles {
         Ok(true)
     }
 
-    pub fn path(&self, artifact: ArtifactId) -> PathBuf {
+    /// Opens a published artifact body for streaming, returning `None` when the file
+    /// is absent so callers can self-heal stale metadata without knowing the on-disk
+    /// layout.
+    pub(crate) async fn open_body(
+        &self,
+        artifact: ArtifactId,
+    ) -> Result<Option<tokio::fs::File>, LocalError> {
+        match tokio::fs::File::open(self.path(artifact)).await {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(LocalError::Io(error)),
+        }
+    }
+
+    fn path(&self, artifact: ArtifactId) -> PathBuf {
         let digest = artifact.digest().to_string();
         // Two-level sharding keeps any single directory manageable at high cardinality.
         self.root
