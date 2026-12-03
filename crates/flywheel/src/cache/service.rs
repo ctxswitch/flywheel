@@ -50,9 +50,25 @@ pub struct LocatedArtifact {
     pub metadata: ArtifactMetadata,
 }
 
+pub struct ReferenceBinding {
+    pub name: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl ReferenceBinding {
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            etag: None,
+            last_modified: None,
+        }
+    }
+}
+
 pub enum PublicationTarget {
     ById(ArtifactId),
-    ContentAddressed { reference: Option<String> },
+    ContentAddressed { reference: Option<ReferenceBinding> },
 }
 
 pub struct PublishRequest<S> {
@@ -159,14 +175,14 @@ impl CacheService {
             PublicationTarget::ById(artifact) => (artifact, None),
             PublicationTarget::ContentAddressed { reference } => {
                 let artifact = ArtifactId::from_digest(staged.digest);
-                let reference = reference.map(|reference| {
+                let reference = reference.map(|binding| {
                     (
-                        reference,
+                        binding.name,
                         ReferenceRecord {
                             artifact,
                             updated_at: self.clock.now(),
-                            etag: None,
-                            last_modified: None,
+                            etag: binding.etag,
+                            last_modified: binding.last_modified,
                         },
                     )
                 });
@@ -198,6 +214,15 @@ impl CacheService {
         }
         self.metrics.miss();
         Ok(None)
+    }
+
+    /// Opens a published artifact body without recording cache hit/miss metrics or
+    /// recency. Used when streaming a body that was just published on a proxy miss.
+    pub(crate) async fn open_artifact(
+        &self,
+        artifact: ArtifactId,
+    ) -> Result<Option<LocatedArtifact>, CacheError> {
+        self.locate_local(artifact).await
     }
 
     pub async fn bind_reference(

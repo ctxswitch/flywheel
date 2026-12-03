@@ -8,7 +8,7 @@ mod proxy_test;
 use crate::{
     cache::{
         Admission, CacheError, CacheService, Durability, LocatedArtifact, PublicationTarget,
-        PublishRequest, StoredEncoding,
+        PublishRequest, ReferenceBinding, StoredEncoding,
     },
     clock::Clock,
     config::Config,
@@ -243,7 +243,13 @@ impl ProxyService {
                 match self
                     .cache
                     .publish_or_reject(PublishRequest {
-                        target: PublicationTarget::ContentAddressed { reference: None },
+                        target: PublicationTarget::ContentAddressed {
+                            reference: Some(ReferenceBinding {
+                                name: reference,
+                                etag,
+                                last_modified,
+                            }),
+                        },
                         content_type,
                         stream: response.bytes_stream(),
                         content_length: upstream_length,
@@ -253,25 +259,15 @@ impl ProxyService {
                     .await?
                 {
                     Admission::Published(publication) => {
-                        self.cache
-                            .bind_reference_with_validators(
-                                reference,
-                                publication.artifact,
-                                etag,
-                                last_modified,
-                                Durability::BestEffort,
-                            )
-                            .await?;
-                        let located =
-                            self.cache
-                                .locate(publication.artifact)
-                                .await?
-                                .ok_or_else(|| {
-                                    ProxyError::Unavailable(
-                                        "published package body vanished before response"
-                                            .to_owned(),
-                                    )
-                                })?;
+                        let located = self
+                            .cache
+                            .open_artifact(publication.artifact)
+                            .await?
+                            .ok_or_else(|| {
+                                ProxyError::Unavailable(
+                                    "published package body vanished before response".to_owned(),
+                                )
+                            })?;
                         Ok(ProxyOutcome::Artifact(located))
                     }
                     Admission::Rejected(stream) => {
@@ -405,7 +401,13 @@ impl ProxyService {
         match self
             .cache
             .publish(PublishRequest {
-                target: PublicationTarget::ContentAddressed { reference: None },
+                target: PublicationTarget::ContentAddressed {
+                    reference: Some(ReferenceBinding {
+                        name: reference,
+                        etag,
+                        last_modified,
+                    }),
+                },
                 content_type: content_type.clone(),
                 stream: body,
                 content_length: Some(length),
@@ -414,23 +416,7 @@ impl ProxyService {
             })
             .await
         {
-            Ok(publication) => {
-                self.cache
-                    .bind_reference_with_validators(
-                        reference,
-                        publication.artifact,
-                        etag,
-                        last_modified,
-                        Durability::BestEffort,
-                    )
-                    .await?;
-                Ok(ProxyOutcome::Upstream {
-                    status: StatusCode::OK,
-                    body: rewritten,
-                    content_type,
-                })
-            }
-            Err(CacheError::OutOfSpace) => Ok(ProxyOutcome::Upstream {
+            Ok(_) | Err(CacheError::OutOfSpace) => Ok(ProxyOutcome::Upstream {
                 status: StatusCode::OK,
                 body: rewritten,
                 content_type,

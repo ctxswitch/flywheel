@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     artifact::ArtifactId,
-    cache::{Durability, PublicationTarget, PublishRequest, StoredEncoding},
+    cache::{Durability, PublicationTarget, PublishRequest, ReferenceBinding, StoredEncoding},
     reference::Reference,
     transport::content_length,
 };
@@ -141,7 +141,7 @@ async fn publish_reference_cache(
         .cache
         .publish(PublishRequest {
             target: PublicationTarget::ContentAddressed {
-                reference: Some(reference),
+                reference: Some(ReferenceBinding::new(reference)),
             },
             content_type: content_type(headers),
             stream: body.into_data_stream(),

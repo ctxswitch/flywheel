@@ -19,7 +19,7 @@ pub use crate::storage::{
 pub(crate) use service::CacheDependencies;
 pub use service::{
     Admission, CacheError, CacheService, LocatedArtifact, Publication, PublicationOutcome,
-    PublicationTarget, PublishRequest,
+    PublicationTarget, PublishRequest, ReferenceBinding,
 };
 pub(crate) use space::Mode;
 pub use space::{FreeSpace, SpaceLedger, SpacePolicy, SpaceSnapshot, StatvfsFreeSpace};
