@@ -1,7 +1,7 @@
 use super::{
-    Request, Response,
     manifest::{MANIFEST_MAX_AGE_SECONDS, MANIFEST_VERSION, Manifest, ManifestEntry, manifest_key},
-    read_protocol_line, run_with_io, run_with_shutdown, session,
+    protocol::{Request, Response, read_protocol_line},
+    run_with_io, run_with_shutdown, session, store,
 };
 use crate::cli::{Cli, Options};
 use axum::{
@@ -323,16 +323,16 @@ async fn pruning_removes_only_expired_objects_and_abandoned_temp_files() {
     }
     age(&expired, object_max_age.as_secs() + 60);
     age(&live, object_max_age.as_secs() - 60);
-    age(&abandoned, super::TEMPORARY_MAX_AGE.as_secs() + 60);
+    age(&abandoned, store::TEMPORARY_MAX_AGE.as_secs() + 60);
 
     // Disabled object pruning keeps every object but still clears temp trash.
-    super::prune_stale_files(directory.path(), now, None).await;
+    store::prune_stale_files(directory.path(), now, None).await;
     assert!(expired.exists());
     assert!(live.exists());
     assert!(!abandoned.exists());
     assert!(in_flight.exists());
 
-    super::prune_stale_files(directory.path(), now, Some(object_max_age)).await;
+    store::prune_stale_files(directory.path(), now, Some(object_max_age)).await;
     assert!(!expired.exists());
     assert!(live.exists());
     assert!(in_flight.exists());
