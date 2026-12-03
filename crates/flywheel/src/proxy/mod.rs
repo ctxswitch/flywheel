@@ -22,8 +22,8 @@ use http::{StatusCode, header};
 use negotiate::{PythonRepresentation, negotiate_npm, negotiate_python};
 use rewrite::{rewrite_npm, rewrite_python_html, rewrite_python_json};
 use sha2::{Digest as _, Sha256};
-use std::{convert::Infallible, pin::Pin, sync::Arc};
-use tokio::sync::{Mutex, Semaphore};
+use std::{convert::Infallible, hash::Hash, pin::Pin, sync::Arc};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use upstream::{UpstreamClient, content_length, header_string};
 use url::Url;
 
@@ -115,7 +115,7 @@ pub struct ProxyService {
     upstream: UpstreamClient,
     ttl: u64,
     concurrency: Arc<Semaphore>,
-    requests: DashMap<String, Arc<Mutex<()>>>,
+    requests: SingleFlight<ReferenceKey>,
 }
 
 struct MetadataPublication {
@@ -139,7 +139,7 @@ impl ProxyService {
             upstream,
             ttl: config.proxy_revalidation_seconds,
             concurrency: Arc::new(Semaphore::new(config.proxy_concurrency)),
-            requests: DashMap::new(),
+            requests: SingleFlight::new(),
         })
     }
 
@@ -184,18 +184,7 @@ impl ProxyService {
             return Ok(outcome);
         }
 
-        let key = reference.encode();
-        let lock = Arc::clone(
-            self.requests
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .value(),
-        );
-        let _flight = RequestFlight {
-            requests: &self.requests,
-            key,
-        };
-        let _coalesced = lock.lock().await;
+        let _coalesced = self.requests.lock(reference.clone()).await;
         // Re-read behind the coalescing lock: whichever request held it may already have
         // refreshed this reference.
         let current = self.cache.resolve_reference(&reference).await?;
@@ -454,26 +443,73 @@ fn proxy_reference(
     }
 }
 
-/// Removes a proxy coalescing entry once this is the last request referencing it, keeping
-/// the `requests` map bounded across the process lifetime.
-///
-/// Invariant: every request-owned `Arc<Mutex<()>>` clone is paired with one
-/// `RequestFlight`. At the call site the clone is declared first, this flight second,
-/// and the mutex guard last, so reverse drop order is mutex guard → flight → request
-/// clone. A count of two therefore means only the map and this request still own the
-/// lock; another paired waiter keeps the count higher and its later flight retries
-/// removal. An unpaired clone can leave the entry behind: it may keep the count above
-/// two when the last flight drops, and dropping that clone later performs no retry.
-struct RequestFlight<'a> {
-    requests: &'a DashMap<String, Arc<Mutex<()>>>,
-    key: String,
+/// Keyed async mutex table that removes a key's entry once the last holder or waiter
+/// drops, keeping the map bounded across the process lifetime.
+pub(super) struct SingleFlight<K: Eq + Hash> {
+    locks: DashMap<K, Arc<Mutex<()>>>,
 }
 
-impl Drop for RequestFlight<'_> {
-    fn drop(&mut self) {
-        self.requests
-            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) <= 2);
+impl<K: Eq + Hash> SingleFlight<K> {
+    pub(super) fn new() -> Self {
+        Self {
+            locks: DashMap::new(),
+        }
     }
+
+    pub(super) async fn lock(&self, key: K) -> FlightGuard<'_, K>
+    where
+        K: Clone,
+    {
+        let lock = Arc::clone(
+            self.locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .value(),
+        );
+        // Arm map cleanup before awaiting so even a cancelled waiter drops its Arc
+        // and removes the map entry if it was the last reference.
+        let mut entry = EntryGuard {
+            locks: &self.locks,
+            key,
+            lock: Some(lock),
+        };
+        let guard = Arc::clone(entry.lock.as_ref().expect("lock present"))
+            .lock_owned()
+            .await;
+        // Transfer the sole request-side Arc to `OwnedMutexGuard` so dropping `guard`
+        // before `_entry` leaves `strong_count == 1` whenever no other waiter exists.
+        entry.lock = None;
+        FlightGuard {
+            _guard: guard,
+            _entry: entry,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.locks.contains_key(key)
+    }
+}
+
+struct EntryGuard<'a, K: Eq + Hash> {
+    locks: &'a DashMap<K, Arc<Mutex<()>>>,
+    key: K,
+    lock: Option<Arc<Mutex<()>>>,
+}
+
+impl<K: Eq + Hash> Drop for EntryGuard<'_, K> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        self.locks
+            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
+/// Active single-flight section. Rust drops struct fields in declaration order, so
+/// `_guard` releases the mutex and its `Arc` before `_entry` checks `strong_count == 1`.
+pub(super) struct FlightGuard<'a, K: Eq + Hash> {
+    _guard: OwnedMutexGuard<()>,
+    _entry: EntryGuard<'a, K>,
 }
 
 #[derive(Debug, thiserror::Error)]
