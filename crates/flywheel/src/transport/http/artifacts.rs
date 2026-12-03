@@ -207,15 +207,35 @@ pub(super) async fn serve_located_artifact(
     builder.body(body).unwrap()
 }
 
-fn accepts_zstd(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().split(';').next().map(str::trim) == Some("zstd"))
-        })
+pub(super) fn accepts_zstd(headers: &HeaderMap) -> bool {
+    let mut best: Option<f32> = None;
+    for value in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for item in value.split(',') {
+            let mut parts = item.split(';');
+            let Some(coding) = parts.next().map(str::trim) else {
+                continue;
+            };
+            if !coding.eq_ignore_ascii_case("zstd") {
+                continue;
+            }
+            let quality = parts
+                .filter_map(|param| param.trim().split_once('='))
+                .find_map(|(name, value)| {
+                    name.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then(|| value.trim().parse::<f32>().ok())
+                        .flatten()
+                })
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            best = Some(best.map_or(quality, |current| current.max(quality)));
+        }
+    }
+    best.is_some_and(|quality| quality > 0.0)
 }
 
 #[derive(Clone, Copy, Debug)]

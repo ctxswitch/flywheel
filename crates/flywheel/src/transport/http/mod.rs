@@ -1,4 +1,6 @@
 mod artifacts;
+#[cfg(test)]
+mod artifacts_test;
 mod build_cache;
 mod packages;
 mod references;
