@@ -16,13 +16,13 @@ use futures_util::Stream;
 use std::sync::Arc;
 
 pub struct CacheService {
-    metadata: RocksMetadata,
-    files: ArtifactFiles,
+    pub(super) metadata: RocksMetadata,
+    pub(super) files: ArtifactFiles,
     max_upload_bytes: u64,
     expiry_seconds: u64,
-    space: Arc<SpaceLedger>,
+    pub(super) space: Arc<SpaceLedger>,
     recent_use: RecentUse,
-    stripes: Stripes,
+    pub(super) stripes: Stripes,
     reclaim_candidate_limit: usize,
     reclaim_byte_limit: u64,
     orphan_scan_limit: usize,
@@ -361,23 +361,30 @@ impl CacheService {
         };
         // Open the published file directly rather than stat-ing first: a cache hit is
         // the hottest path, and the open both proves existence and yields the handle the
-        // response streams, so we spend one filesystem syscall instead of two. A missing
-        // file self-heals the stale metadata row exactly as the previous `exists` check did.
-        let path = self.files.path(artifact);
-        let file = match tokio::fs::File::open(&path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _stripe = self.stripes.artifact(artifact).await;
-                self.metadata.remove_artifact(artifact).await?;
-                return Ok(None);
-            }
-            Err(error) => return Err(LocalError::Io(error).into()),
-        };
-        Ok(Some(LocatedArtifact {
-            artifact,
-            file,
-            metadata,
-        }))
+        // response streams, so we spend one filesystem syscall instead of two.
+        if let Some(file) = self.files.open_body(artifact).await? {
+            return Ok(Some(LocatedArtifact {
+                artifact,
+                file,
+                metadata,
+            }));
+        }
+        // Serialize under the transition stripe and re-check before deleting metadata so
+        // a concurrent republish cannot have its freshly committed metadata wiped.
+        let _stripe = self.stripes.artifact(artifact).await;
+        if let Some(file) = self.files.open_body(artifact).await? {
+            return Ok(self
+                .metadata
+                .artifact(artifact)
+                .await?
+                .map(|metadata| LocatedArtifact {
+                    artifact,
+                    file,
+                    metadata,
+                }));
+        }
+        self.metadata.remove_artifact(artifact).await?;
+        Ok(None)
     }
 
     async fn commit_staged(

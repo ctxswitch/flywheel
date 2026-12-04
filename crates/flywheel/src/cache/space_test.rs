@@ -126,3 +126,61 @@ fn refresh_failure_retains_last_observation_but_stops_reservations() {
     assert!(!ledger.degraded());
     assert!(ledger.try_reserve(1));
 }
+
+#[test]
+fn refresh_preserves_commits_made_while_sampling_free_space() {
+    use std::sync::{Barrier, OnceLock};
+
+    struct BlockingSource {
+        free: AtomicU64,
+        on_sample: OnceLock<(Arc<Barrier>, Arc<Barrier>)>,
+    }
+
+    impl FreeSpace for BlockingSource {
+        fn free_bytes(&self) -> Option<u64> {
+            let value = self.free.load(Ordering::SeqCst);
+            if let Some((entered, release)) = self.on_sample.get() {
+                entered.wait();
+                release.wait();
+            }
+            Some(value)
+        }
+    }
+
+    let source = Arc::new(BlockingSource {
+        free: AtomicU64::new(100),
+        on_sample: OnceLock::new(),
+    });
+    let ledger = Arc::new(ledger_from(Arc::clone(&source) as Arc<dyn FreeSpace>));
+
+    // Commit 30 bytes before the refresh starts; the next statvfs reflects them.
+    assert!(ledger.try_reserve(30));
+    ledger.commit(30);
+    source.free.store(70, Ordering::SeqCst);
+
+    // Reserve another 40 bytes that will commit while `refresh` is mid-sample.
+    assert!(ledger.try_reserve(40));
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let _ = source
+        .on_sample
+        .set((Arc::clone(&entered), Arc::clone(&release)));
+
+    let refreshing = Arc::clone(&ledger);
+    let handle = std::thread::spawn(move || refreshing.refresh());
+
+    entered.wait();
+    ledger.commit(40);
+    release.wait();
+    handle.join().unwrap();
+
+    // The 30 bytes committed before `refresh` were reconciled into `free_observed`,
+    // while the 40 bytes committed during `refresh` stayed in `committed_since`.
+    let snapshot = ledger.snapshot();
+    assert_eq!(snapshot.free_observed, 70);
+    assert_eq!(snapshot.reserved, 0);
+    assert_eq!(snapshot.committed_since, 40);
+    assert!(ledger.try_reserve(30));
+    assert!(!ledger.try_reserve(1));
+}
