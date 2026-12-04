@@ -97,6 +97,30 @@ pub(crate) fn header_string(headers: &HeaderMap, name: impl AsHeaderName) -> Opt
     header_str(headers, name).map(str::to_owned)
 }
 
+/// Joins all valid string values for a repeatable comma-separated header (such as
+/// `Accept`) without allocating when only a single header is present.
+pub(crate) fn joined_header<'a>(
+    headers: &'a HeaderMap,
+    name: impl AsHeaderName,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let mut values = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
+    let first = values.next()?;
+    match values.next() {
+        None => Some(std::borrow::Cow::Borrowed(first)),
+        Some(second) => {
+            let mut joined = String::with_capacity(first.len() + 1 + second.len());
+            joined.push_str(first);
+            joined.push(',');
+            joined.push_str(second);
+            for next in values {
+                joined.push(',');
+                joined.push_str(next);
+            }
+            Some(std::borrow::Cow::Owned(joined))
+        }
+    }
+}
+
 /// Parses a `Content-Length` header so uploads can size their reservation up front.
 pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
     header_str(headers, header::CONTENT_LENGTH)?.parse().ok()
