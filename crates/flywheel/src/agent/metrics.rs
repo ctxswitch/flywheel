@@ -1,6 +1,6 @@
 use crate::telemetry::{
-    PrefetchRecorder, encode_registry, histogram, int_counter, int_gauge, saturating_i64,
-    transfer_buckets,
+    PrefetchOutcome, PrefetchRecorder, encode_registry, histogram, int_counter, int_gauge,
+    saturating_i64, transfer_buckets,
 };
 use prometheus::{Histogram, IntCounter, IntGauge, Registry};
 use std::time::Duration;
@@ -133,20 +133,6 @@ impl AgentMetrics {
         })
     }
 
-    pub(super) fn record_prefetch_status(&self, status: reqwest::StatusCode) {
-        if status.is_success() {
-            self.prefetch_hits.inc();
-        } else if status == reqwest::StatusCode::NOT_FOUND {
-            self.prefetch_misses.inc();
-        } else {
-            self.prefetch_unavailable.inc();
-        }
-    }
-
-    pub(super) fn record_prefetch_unavailable(&self) {
-        self.prefetch_unavailable.inc();
-    }
-
     pub(super) fn encode(&self, members: usize, ejected: usize) -> prometheus::Result<Vec<u8>> {
         self.ring_members.set(saturating_i64(members as u64));
         self.ring_ejected.set(saturating_i64(ejected as u64));
@@ -161,10 +147,13 @@ impl PrefetchRecorder for AgentMetrics {
         self.prefetch_in_flight.get()
     }
 
-    /// The agent classifies a prefetch where it learns the outcome — a forwarded
-    /// response, an empty ring, or a send failure — because a degraded build-cache
-    /// read returns `404` and must count as `unavailable`, not a shard `miss`.
-    fn prefetch_response(&self, _status: u16) {}
+    fn prefetch_outcome(&self, outcome: PrefetchOutcome) {
+        match outcome {
+            PrefetchOutcome::Hit => self.prefetch_hits.inc(),
+            PrefetchOutcome::Miss => self.prefetch_misses.inc(),
+            PrefetchOutcome::Unavailable => self.prefetch_unavailable.inc(),
+        }
+    }
 
     fn prefetch_finished(&self, duration: Duration, bytes: u64, completed: bool) {
         self.prefetch_in_flight.dec();

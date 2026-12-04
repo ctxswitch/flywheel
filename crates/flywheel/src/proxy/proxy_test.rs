@@ -1,57 +1,67 @@
-use super::RequestFlight;
-use dashmap::DashMap;
+use super::SingleFlight;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
 
 #[tokio::test]
-async fn last_paired_request_removes_the_flight_entry() {
-    let requests = DashMap::new();
+async fn last_holder_removes_the_flight_entry() {
+    let flights = SingleFlight::new();
     let key = "proxy:test".to_owned();
-    requests.insert(key.clone(), Arc::new(Mutex::new(())));
 
-    let lock = Arc::clone(requests.get(&key).unwrap().value());
-    let flight = RequestFlight {
-        requests: &requests,
-        key: key.clone(),
-    };
-    let guard = lock.lock().await;
-
+    let guard = flights.lock(key.clone()).await;
+    assert!(flights.contains(&key));
     drop(guard);
-    drop(flight);
 
-    assert!(!requests.contains_key(&key));
-    drop(lock);
+    assert!(!flights.contains(&key));
 }
 
 #[tokio::test]
-async fn flight_entry_stays_while_another_paired_waiter_exists() {
-    let requests = DashMap::new();
+async fn flight_entry_stays_while_another_waiter_exists() {
+    let flights = Arc::new(SingleFlight::new());
     let key = "proxy:test".to_owned();
-    requests.insert(key.clone(), Arc::new(Mutex::new(())));
 
-    let first_lock = Arc::clone(requests.get(&key).unwrap().value());
-    let first_flight = RequestFlight {
-        requests: &requests,
-        key: key.clone(),
-    };
-    let first_guard = first_lock.lock().await;
+    let first = flights.lock(key.clone()).await;
+    let waiter_started = Arc::new(Notify::new());
+    let waiter = tokio::spawn({
+        let flights = Arc::clone(&flights);
+        let key = key.clone();
+        let waiter_started = Arc::clone(&waiter_started);
+        async move {
+            waiter_started.notify_one();
+            let guard = flights.lock(key).await;
+            drop(guard);
+        }
+    });
+    waiter_started.notified().await;
+    tokio::task::yield_now().await;
 
-    // The second request owns both parts of the invariant while it waits: an Arc
-    // clone and a flight that will retry removal when this request finishes.
-    let second_lock = Arc::clone(requests.get(&key).unwrap().value());
-    let second_flight = RequestFlight {
-        requests: &requests,
-        key: key.clone(),
-    };
+    drop(first);
+    waiter.await.unwrap();
+    assert!(!flights.contains(&key));
+}
 
-    drop(first_guard);
-    drop(first_flight);
-    assert!(requests.contains_key(&key));
-    drop(first_lock);
+#[tokio::test]
+async fn cancelled_waiter_does_not_leak_the_flight_entry() {
+    let flights = Arc::new(SingleFlight::new());
+    let key = "proxy:cancelled".to_owned();
 
-    let second_guard = second_lock.lock().await;
-    drop(second_guard);
-    drop(second_flight);
-    assert!(!requests.contains_key(&key));
-    drop(second_lock);
+    let first = flights.lock(key.clone()).await;
+    let waiter_started = Arc::new(Notify::new());
+    let waiter = tokio::spawn({
+        let flights = Arc::clone(&flights);
+        let key = key.clone();
+        let waiter_started = Arc::clone(&waiter_started);
+        async move {
+            waiter_started.notify_one();
+            let _guard = flights.lock(key).await;
+        }
+    });
+    waiter_started.notified().await;
+    tokio::task::yield_now().await;
+
+    waiter.abort();
+    let _ = waiter.await;
+    assert!(flights.contains(&key));
+
+    drop(first);
+    assert!(!flights.contains(&key));
 }

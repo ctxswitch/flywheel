@@ -2,9 +2,9 @@ use super::{
     AppState, ForegroundPermit, acquire_foreground, artifacts::serve_located_artifact,
     body_with_permit, busy_response,
 };
-use crate::proxy::{
-    Protocol, ProxyError, ProxyOutcome, Transform,
-    rewrite::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
+use crate::{
+    proxy::{Protocol, ProxyError, ProxyOutcome, Transform},
+    transport::routes::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
 };
 use axum::{
     Json,
