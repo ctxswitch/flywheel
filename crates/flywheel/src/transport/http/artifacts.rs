@@ -1,6 +1,6 @@
 use super::{
-    AppState, ForegroundPermit, acquire_foreground, busy_response, cache_write_failure,
-    content_type,
+    AppState, ForegroundPermit, acquire_foreground, body_with_permit, busy_response,
+    cache_write_failure, content_type,
 };
 use crate::{
     artifact::ArtifactId,
@@ -17,7 +17,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
 use serde::Deserialize;
 use std::{io::SeekFrom, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -217,18 +216,6 @@ fn accepts_zstd(headers: &HeaderMap) -> bool {
                 .split(',')
                 .any(|token| token.trim().split(';').next().map(str::trim) == Some("zstd"))
         })
-}
-
-/// Streams a body while holding the foreground permit until the stream is dropped.
-fn body_with_permit<S>(stream: S, permit: ForegroundPermit) -> Body
-where
-    S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + Unpin + 'static,
-{
-    let stream =
-        futures_util::stream::unfold((stream, permit), |(mut stream, permit)| async move {
-            stream.next().await.map(|item| (item, (stream, permit)))
-        });
-    Body::from_stream(stream)
 }
 
 #[derive(Clone, Copy, Debug)]

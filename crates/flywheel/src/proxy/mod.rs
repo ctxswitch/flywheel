@@ -16,7 +16,7 @@ use crate::{
 };
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt, stream};
 use http::{StatusCode, header};
 use negotiate::{PythonRepresentation, negotiate_npm, negotiate_python};
 use rewrite::{rewrite_npm, rewrite_python_html, rewrite_python_json};
@@ -201,7 +201,7 @@ impl ProxyService {
         if let Some(outcome) = self.fresh_outcome(current.as_ref()).await? {
             return Ok(outcome);
         }
-        let _permit = self
+        let permit = self
             .concurrency
             .clone()
             .try_acquire_owned()
@@ -276,10 +276,18 @@ impl ProxyService {
                     }
                     Admission::Rejected(stream) => {
                         tracing::warn!(%url, "package cache bypassed under disk pressure");
+                        // Carry the upstream concurrency permit on the passthrough stream
+                        // so slow clients keep holding their upstream slot until done.
+                        let passthrough = stream::unfold(
+                            (Box::pin(stream), permit),
+                            |(mut stream, permit)| async move {
+                                stream.next().await.map(|item| (item, (stream, permit)))
+                            },
+                        );
                         Ok(ProxyOutcome::UpstreamStream {
                             status,
                             content_type: bypass_content_type,
-                            body: Box::pin(stream),
+                            body: Box::pin(passthrough),
                         })
                     }
                 }
