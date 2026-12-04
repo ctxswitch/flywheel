@@ -16,17 +16,23 @@ use bytes::Bytes;
 use futures_util::Stream;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CachePolicy {
+    pub max_upload_bytes: u64,
+    pub expiry_seconds: u64,
+    pub bloom_bits: usize,
+    pub reclaim_candidate_limit: usize,
+    pub reclaim_byte_limit: u64,
+    pub orphan_scan_limit: usize,
+}
+
 pub struct CacheService {
     pub(super) metadata: RocksMetadata,
     pub(super) files: ArtifactFiles,
-    max_upload_bytes: u64,
-    expiry_seconds: u64,
+    policy: CachePolicy,
     pub(super) space: Arc<SpaceLedger>,
     recent_use: RecentUse,
     pub(super) stripes: Stripes,
-    reclaim_candidate_limit: usize,
-    reclaim_byte_limit: u64,
-    orphan_scan_limit: usize,
     clock: Arc<dyn Clock>,
     metrics: Arc<Metrics>,
 }
@@ -34,15 +40,10 @@ pub struct CacheService {
 pub(crate) struct CacheDependencies {
     pub metadata: RocksMetadata,
     pub files: ArtifactFiles,
-    pub max_upload_bytes: u64,
-    pub expiry_seconds: u64,
+    pub policy: CachePolicy,
     pub space: Arc<SpaceLedger>,
     pub clock: Arc<dyn Clock>,
     pub metrics: Arc<Metrics>,
-    pub bloom_bits: usize,
-    pub reclaim_candidate_limit: usize,
-    pub reclaim_byte_limit: u64,
-    pub orphan_scan_limit: usize,
 }
 
 pub struct LocatedArtifact {
@@ -112,14 +113,10 @@ impl CacheService {
         Self {
             metadata: dependencies.metadata,
             files: dependencies.files,
-            max_upload_bytes: dependencies.max_upload_bytes,
-            expiry_seconds: dependencies.expiry_seconds,
+            recent_use: RecentUse::new(dependencies.policy.bloom_bits),
+            policy: dependencies.policy,
             space: dependencies.space,
-            recent_use: RecentUse::new(dependencies.bloom_bits),
             stripes: Stripes::new(),
-            reclaim_candidate_limit: dependencies.reclaim_candidate_limit,
-            reclaim_byte_limit: dependencies.reclaim_byte_limit,
-            orphan_scan_limit: dependencies.orphan_scan_limit,
             clock: dependencies.clock,
             metrics: dependencies.metrics,
         }
@@ -160,7 +157,7 @@ impl CacheService {
             .files
             .stage(
                 stream,
-                self.max_upload_bytes,
+                self.policy.max_upload_bytes,
                 content_length,
                 self.space.clone(),
                 durability,
@@ -276,7 +273,11 @@ impl CacheService {
     /// missing) self-heals lazily on GET or eviction instead.
     pub async fn reconcile(&self) -> Result<(), CacheError> {
         self.files.remove_temporary_files().await?;
-        for artifact in self.files.orphan_scan(self.orphan_scan_limit).await? {
+        for artifact in self
+            .files
+            .orphan_scan(self.policy.orphan_scan_limit)
+            .await?
+        {
             if self.metadata.artifact(artifact).await?.is_some() {
                 continue;
             }
@@ -309,14 +310,19 @@ impl CacheService {
     /// ignored and queue heads are evicted toward the high watermark.
     pub async fn run_maintenance_once(&self) -> Result<usize, CacheError> {
         self.space.refresh();
-        self.metrics.record_space(self.space.snapshot());
+        let snapshot = self.space.snapshot();
+        self.metrics.record_space(
+            snapshot.free_observed,
+            snapshot.reserved,
+            snapshot.committed_since,
+        );
         let mode = self.space.mode();
         let now = self.clock.now();
-        let mut remaining_bytes = self.reclaim_byte_limit;
+        let mut remaining_bytes = self.policy.reclaim_byte_limit;
         let mut reclaimed = 0;
         let candidates = self
             .metadata
-            .reclaim_candidates(self.reclaim_candidate_limit)
+            .reclaim_candidates(self.policy.reclaim_candidate_limit)
             .await?;
         for candidate in candidates {
             if remaining_bytes == 0 {
@@ -330,7 +336,7 @@ impl CacheService {
             let _stripe = self.stripes.artifact(candidate.artifact).await;
             if mode == Mode::Normal && self.recent_use.seen(candidate.artifact) {
                 // Recently used: extend the soft deadline instead of evicting.
-                let new_deadline = now.saturating_add(self.expiry_seconds);
+                let new_deadline = now.saturating_add(self.policy.expiry_seconds);
                 self.metadata
                     .requeue(candidate.artifact, candidate.eligible_at, new_deadline)
                     .await?;
@@ -442,7 +448,7 @@ impl CacheService {
                     content_len: len,
                     content_type: commit.content_type,
                     created_at: now,
-                    eligible_at: now.saturating_add(self.expiry_seconds),
+                    eligible_at: now.saturating_add(self.policy.expiry_seconds),
                     stored_len,
                     encoding,
                 },

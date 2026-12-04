@@ -1,26 +1,27 @@
+use crate::cache::{CachePolicy, SpacePolicy};
 use std::path::{Path, PathBuf};
 
 /// Single source of truth for replica configuration defaults, shared by both
 /// `Config::new` (embedders and tests) and `ServeArgs` (`cli.rs`).
-pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-pub const DEFAULT_EXPIRY_SECONDS: u64 = 7 * 24 * 60 * 60;
-pub const DEFAULT_FOREGROUND_CONCURRENCY: usize = 256;
-pub const DEFAULT_RESERVATION_EXTENT_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_LOW_WATERMARK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const DEFAULT_HIGH_WATERMARK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-pub const DEFAULT_EMERGENCY_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
-pub const DEFAULT_BLOOM_BITS: usize = 1 << 20;
-pub const DEFAULT_RECLAIM_CANDIDATE_LIMIT: usize = 256;
-pub const DEFAULT_RECLAIM_BYTE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
-pub const DEFAULT_ORPHAN_SCAN_LIMIT: usize = 4096;
-pub const DEFAULT_GO_UPSTREAM: &str = "https://proxy.golang.org/";
-pub const DEFAULT_PYTHON_UPSTREAM: &str = "https://pypi.org/simple/";
-pub const DEFAULT_NPM_UPSTREAM: &str = "https://registry.npmjs.org/";
-pub const DEFAULT_CARGO_INDEX_UPSTREAM: &str = "https://index.crates.io/";
-pub const DEFAULT_CARGO_CRATE_UPSTREAM: &str = "https://static.crates.io/crates/";
-pub const DEFAULT_PROXY_REVALIDATION_SECONDS: u64 = 300;
-pub const DEFAULT_PROXY_CONCURRENCY: usize = 64;
-pub const DEFAULT_UPSTREAM_TIMEOUT_SECONDS: u64 = 30;
+pub(crate) const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_EXPIRY_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub(crate) const DEFAULT_FOREGROUND_CONCURRENCY: usize = 256;
+pub(crate) const DEFAULT_RESERVATION_EXTENT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_LOW_WATERMARK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_HIGH_WATERMARK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_EMERGENCY_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_BLOOM_BITS: usize = 1 << 20;
+pub(crate) const DEFAULT_RECLAIM_CANDIDATE_LIMIT: usize = 256;
+pub(crate) const DEFAULT_RECLAIM_BYTE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_ORPHAN_SCAN_LIMIT: usize = 4096;
+pub(crate) const DEFAULT_GO_UPSTREAM: &str = "https://proxy.golang.org/";
+pub(crate) const DEFAULT_PYTHON_UPSTREAM: &str = "https://pypi.org/simple/";
+pub(crate) const DEFAULT_NPM_UPSTREAM: &str = "https://registry.npmjs.org/";
+pub(crate) const DEFAULT_CARGO_INDEX_UPSTREAM: &str = "https://index.crates.io/";
+pub(crate) const DEFAULT_CARGO_CRATE_UPSTREAM: &str = "https://static.crates.io/crates/";
+pub(crate) const DEFAULT_PROXY_REVALIDATION_SECONDS: u64 = 300;
+pub(crate) const DEFAULT_PROXY_CONCURRENCY: usize = 64;
+pub(crate) const DEFAULT_UPSTREAM_TIMEOUT_SECONDS: u64 = 30;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -131,5 +132,24 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn space_policy(&self) -> SpacePolicy {
+        SpacePolicy {
+            low_watermark: self.low_watermark_bytes,
+            high_watermark: self.high_watermark_bytes,
+            emergency_headroom: self.emergency_headroom_bytes,
+        }
+    }
+
+    pub(crate) fn cache_policy(&self) -> CachePolicy {
+        CachePolicy {
+            max_upload_bytes: self.max_upload_bytes,
+            expiry_seconds: self.expiry_seconds,
+            bloom_bits: self.bloom_bits,
+            reclaim_candidate_limit: self.reclaim_candidate_limit,
+            reclaim_byte_limit: self.reclaim_byte_limit,
+            orphan_scan_limit: self.orphan_scan_limit,
+        }
     }
 }
