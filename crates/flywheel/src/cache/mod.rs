@@ -12,7 +12,6 @@ mod space_test;
 
 pub use crate::artifact::StoredEncoding;
 pub use crate::storage::{
-    local::LocalError,
     metadata::{Durability, MetadataError, ReferenceRecord},
     records::RecordError,
 };
