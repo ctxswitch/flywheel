@@ -115,8 +115,12 @@ impl Config {
             ("cargo index upstream", &self.cargo_index_upstream),
             ("cargo crate upstream", &self.cargo_crate_upstream),
         ] {
-            url::Url::parse(value)
+            let parsed = url::Url::parse(value)
                 .map_err(|error| anyhow::anyhow!("{name} URL is invalid: {error}"))?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https") && parsed.has_host(),
+                "{name} URL must be an http(s) URL with a host"
+            );
         }
         for entry in &self.proxy_allowed_origins {
             let origin = url::Url::parse(entry)

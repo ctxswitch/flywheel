@@ -292,3 +292,21 @@ async fn refresh_failure_keeps_the_last_good_membership() {
     assert!(state.ring().is_empty());
     assert_eq!(state.status().last_error, None);
 }
+
+#[test]
+fn apply_snapshot_reports_initial_and_membership_changes() {
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let state = RingState::new(clock, 1, 30);
+
+    let first = state.apply_snapshot(three_members());
+    assert!(first.changed);
+    assert_eq!(first.members, 3);
+
+    let identical = state.apply_snapshot(three_members());
+    assert!(!identical.changed);
+    assert_eq!(identical.members, 3);
+
+    let shrunk = state.apply_snapshot(three_members().into_iter().take(2).collect());
+    assert!(shrunk.changed);
+    assert_eq!(shrunk.members, 2);
+}
