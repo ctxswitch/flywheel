@@ -4,7 +4,10 @@ use super::{
 };
 use crate::{
     proxy::{Protocol, ProxyError, ProxyOutcome, Transform},
-    transport::routes::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
+    transport::{
+        header_str,
+        routes::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
+    },
 };
 use axum::{
     Json,
@@ -56,9 +59,7 @@ pub(super) async fn python_simple_root(
 }
 
 async fn fetch_python_simple(state: &Arc<AppState>, path: &str, headers: &HeaderMap) -> Response {
-    let accept = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok());
+    let accept = header_str(headers, header::ACCEPT);
     let Some(transform) = Transform::python_simple(path, accept) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
@@ -88,9 +89,7 @@ pub(super) async fn npm(
     if let Some(encoded) = path.path.strip_prefix(NPM_TARBALL_SUBPATH) {
         return fetch_encoded(&state, Protocol::Npm, encoded, "").await;
     }
-    let accept = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok());
+    let accept = header_str(&headers, header::ACCEPT);
     let Some(transform) = Transform::npm_metadata(accept) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
