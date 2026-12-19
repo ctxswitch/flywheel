@@ -14,6 +14,7 @@ use crate::{
     config::Config,
     reference::ReferenceKey,
     storage::metadata::ReferenceRecord,
+    transport::{content_length, header_string},
 };
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -24,7 +25,7 @@ use rewrite::{rewrite_npm, rewrite_python_html, rewrite_python_json};
 use sha2::{Digest as _, Sha256};
 use std::{convert::Infallible, hash::Hash, pin::Pin, sync::Arc};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
-use upstream::{UpstreamClient, content_length, header_string};
+use upstream::UpstreamClient;
 use url::Url;
 
 /// A borrowed-through upstream body: the response stream handed straight to the client
@@ -41,50 +42,57 @@ pub enum Protocol {
 }
 
 #[derive(Clone, Debug)]
-pub enum Transform {
-    None,
+pub enum MetadataTransform {
     PythonHtml { is_project_page: bool },
     PythonJson { is_project_page: bool },
-    NpmMetadata { abbreviated: bool },
+    Npm { abbreviated: bool },
+}
+
+#[derive(Clone, Debug)]
+pub enum Transform {
+    None,
+    Metadata(MetadataTransform),
 }
 
 impl Transform {
     pub fn python_simple(path: &str, accept: Option<&str>) -> Option<Self> {
         let is_project_page = !path.trim_matches('/').is_empty();
-        match negotiate_python(accept)? {
-            PythonRepresentation::Html => Some(Self::PythonHtml { is_project_page }),
-            PythonRepresentation::Json => Some(Self::PythonJson { is_project_page }),
-        }
+        let metadata = match negotiate_python(accept)? {
+            PythonRepresentation::Html => MetadataTransform::PythonHtml { is_project_page },
+            PythonRepresentation::Json => MetadataTransform::PythonJson { is_project_page },
+        };
+        Some(Self::Metadata(metadata))
     }
 
     pub fn npm_metadata(accept: Option<&str>) -> Option<Self> {
-        negotiate_npm(accept).map(|abbreviated| Self::NpmMetadata { abbreviated })
+        negotiate_npm(accept)
+            .map(|abbreviated| Self::Metadata(MetadataTransform::Npm { abbreviated }))
     }
 
     fn upstream_accept(&self) -> Option<&'static str> {
         match self {
-            Self::PythonHtml { .. } => Some("application/vnd.pypi.simple.v1+html"),
-            Self::PythonJson { .. } => Some("application/vnd.pypi.simple.v1+json"),
-            Self::NpmMetadata {
-                abbreviated: true, ..
-            } => Some("application/vnd.npm.install-v1+json"),
-            Self::NpmMetadata {
-                abbreviated: false, ..
-            } => Some("application/json"),
+            Self::Metadata(MetadataTransform::PythonHtml { .. }) => {
+                Some("application/vnd.pypi.simple.v1+html")
+            }
+            Self::Metadata(MetadataTransform::PythonJson { .. }) => {
+                Some("application/vnd.pypi.simple.v1+json")
+            }
+            Self::Metadata(MetadataTransform::Npm { abbreviated: true }) => {
+                Some("application/vnd.npm.install-v1+json")
+            }
+            Self::Metadata(MetadataTransform::Npm { abbreviated: false }) => {
+                Some("application/json")
+            }
             Self::None => None,
         }
     }
 
     fn cache_variant(&self) -> &'static str {
         match self {
-            Self::PythonHtml { .. } => "html",
-            Self::PythonJson { .. } => "json",
-            Self::NpmMetadata {
-                abbreviated: true, ..
-            } => "install-v1",
-            Self::NpmMetadata {
-                abbreviated: false, ..
-            } => "full",
+            Self::Metadata(MetadataTransform::PythonHtml { .. }) => "html",
+            Self::Metadata(MetadataTransform::PythonJson { .. }) => "json",
+            Self::Metadata(MetadataTransform::Npm { abbreviated: true }) => "install-v1",
+            Self::Metadata(MetadataTransform::Npm { abbreviated: false }) => "full",
             Self::None => "",
         }
     }
@@ -211,9 +219,9 @@ impl ProxyService {
         }
 
         let status = response.status();
-        let content_type = header_string(response.headers().get(header::CONTENT_TYPE));
-        let etag = header_string(response.headers().get(header::ETAG));
-        let last_modified = header_string(response.headers().get(header::LAST_MODIFIED));
+        let content_type = header_string(response.headers(), header::CONTENT_TYPE);
+        let etag = header_string(response.headers(), header::ETAG);
+        let last_modified = header_string(response.headers(), header::LAST_MODIFIED);
         if !status.is_success() {
             return Ok(ProxyOutcome::Upstream {
                 status,
@@ -281,11 +289,9 @@ impl ProxyService {
             // Metadata documents are rewritten once on fetch and stored in their
             // rewritten form, so subsequent cache hits stream straight from disk
             // without re-parsing HTML or JSON.
-            transform @ (Transform::PythonHtml { .. }
-            | Transform::PythonJson { .. }
-            | Transform::NpmMetadata { .. }) => {
+            Transform::Metadata(metadata) => {
                 let raw = response.bytes().await?;
-                let rewritten = self.rewrite_metadata(&url, &transform, &raw)?;
+                let rewritten = self.rewrite_metadata(&url, &metadata, &raw)?;
                 self.serve_metadata(MetadataPublication {
                     reference,
                     content_type,
@@ -350,24 +356,23 @@ impl ProxyService {
     fn rewrite_metadata(
         &self,
         upstream: &Url,
-        transform: &Transform,
+        transform: &MetadataTransform,
         bytes: &[u8],
     ) -> Result<Bytes, ProxyError> {
         match transform {
-            Transform::None => Ok(Bytes::copy_from_slice(bytes)),
-            Transform::PythonHtml { is_project_page } => rewrite_python_html(
+            MetadataTransform::PythonHtml { is_project_page } => rewrite_python_html(
                 upstream,
                 *is_project_page,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Python),
             ),
-            Transform::PythonJson { is_project_page } => rewrite_python_json(
+            MetadataTransform::PythonJson { is_project_page } => rewrite_python_json(
                 upstream,
                 *is_project_page,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Python),
             ),
-            Transform::NpmMetadata { .. } => rewrite_npm(
+            MetadataTransform::Npm { .. } => rewrite_npm(
                 upstream,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Npm),
