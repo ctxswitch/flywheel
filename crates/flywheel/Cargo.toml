@@ -38,9 +38,15 @@ url = "2.5.7"
 [dev-dependencies]
 async-trait.workspace = true
 cacheprog = { path = "../cacheprog" }
+criterion.workspace = true
 flywheel-router = { path = "../flywheel-router" }
+proptest.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+
+[[bench]]
+name = "cache_and_proxy"
+harness = false
 
 # Integration tests in tests/integration/
 [[test]]
@@ -66,3 +72,11 @@ path = "tests/integration/package_proxies.rs"
 [[test]]
 name = "integration_router"
 path = "tests/integration/router.rs"
+
+[[test]]
+name = "stress"
+path = "tests/stress.rs"
+
+[[test]]
+name = "fuzz_properties"
+path = "tests/fuzz_properties.rs"

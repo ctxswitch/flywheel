@@ -92,8 +92,7 @@ pub struct SpaceLedger {
 impl SpaceLedger {
     /// Starts degraded with no observation, then takes the first one through `refresh`
     /// so a ledger whose very first `statvfs` fails stays degraded and admits nothing.
-    #[cfg(test)]
-    pub fn new(source: Arc<dyn FreeSpace>, policy: SpacePolicy) -> Self {
+    pub(crate) fn new(source: Arc<dyn FreeSpace>, policy: SpacePolicy) -> Self {
         let ledger = Self {
             source,
             policy,

@@ -24,7 +24,7 @@ pub(crate) fn metadata_transform(accept: Option<&str>) -> Option<Transform> {
         .map(|abbreviated| Transform::Metadata(MetadataTransform::Npm { abbreviated }))
 }
 
-pub(super) fn rewrite_metadata(
+pub(crate) fn rewrite_metadata(
     upstream: &Url,
     bytes: &[u8],
     allowed: &HashSet<Origin>,

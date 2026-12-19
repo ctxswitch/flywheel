@@ -113,6 +113,10 @@ impl CacheService {
             metrics: dependencies.metrics,
         }
     }
+
+    pub(crate) fn space_snapshot(&self) -> crate::cache::SpaceSnapshot {
+        self.space.snapshot()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

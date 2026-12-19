@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod cacheprog_test;
 #[cfg(test)]
+mod fuzz_test;
+#[cfg(test)]
 mod session_test;
 
 pub mod cli;
@@ -9,6 +11,8 @@ mod protocol;
 mod remote;
 mod session;
 mod store;
+#[doc(hidden)]
+pub mod testing;
 
 pub use remote::{
     REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,

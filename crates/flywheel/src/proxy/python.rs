@@ -37,7 +37,7 @@ pub(crate) fn split_encoded_file(encoded: &str) -> (&str, &'static str) {
         .unwrap_or((encoded, ""))
 }
 
-pub(super) fn rewrite_html(
+pub(crate) fn rewrite_html(
     upstream: &Url,
     is_project_page: bool,
     bytes: &[u8],
@@ -84,7 +84,7 @@ pub(super) fn rewrite_html(
         .map_err(|error| ProxyError::Malformed(format!("invalid Python HTML: {error}")))
 }
 
-pub(super) fn rewrite_json(
+pub(crate) fn rewrite_json(
     upstream: &Url,
     is_project_page: bool,
     bytes: &[u8],

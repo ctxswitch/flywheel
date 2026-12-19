@@ -8,6 +8,8 @@ mod reference;
 mod reference_test;
 mod storage;
 pub mod telemetry;
+#[doc(hidden)]
+pub mod testing;
 mod transport;
 
 pub use flywheel_common::clock;
@@ -149,6 +151,10 @@ impl Flywheel {
     /// Whether the space controller is reclaiming.
     pub fn is_reclaiming(&self) -> bool {
         self.state.cache.is_reclaiming()
+    }
+
+    pub(crate) fn space_snapshot(&self) -> cache::SpaceSnapshot {
+        self.state.cache.space_snapshot()
     }
 }
 
