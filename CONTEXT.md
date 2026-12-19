@@ -15,8 +15,8 @@ identity. References do not protect their targets from eviction and may resolve 
 **Shard**: An independent Flywheel replica owning one local data directory. Shards do not
 replicate data to each other.
 
-**Router**: The optional `flywheel router` process that discovers ready shards via
-DNS SRV and forwards requests to a single owner selected by consistent hashing.
+**Router**: The optional standalone `flywheel-router` process that discovers ready shards
+via DNS SRV and forwards requests to a single owner selected by consistent hashing.
 
 ## Invariants
 

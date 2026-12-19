@@ -101,3 +101,27 @@ fn router_options_validate_rejects_zero_bounds_and_blank_srv() {
     zero_idle_read.idle_read_timeout = Duration::ZERO;
     assert!(zero_idle_read.validate().is_err());
 }
+
+#[test]
+fn cli_parses_standalone_router_flags_and_defaults() {
+    use clap::Parser;
+
+    let parsed = super::cli::Cli::try_parse_from([
+        "flywheel-router",
+        "--srv",
+        "_flywheel._tcp.flywheel-shards.cache.svc.cluster.local",
+    ])
+    .expect("standalone router CLI parses");
+    assert!(!parsed.debug);
+    assert_eq!(parsed.args.listen.to_string(), "127.0.0.1:9080");
+    assert_eq!(parsed.args.refresh_max, 30);
+    assert_eq!(parsed.args.failure_limit, 1);
+    assert_eq!(parsed.args.retry_timeout, 30);
+    assert_eq!(parsed.args.connect_timeout, 5);
+    assert_eq!(parsed.args.idle_read_timeout, 60);
+
+    assert!(
+        super::cli::Cli::try_parse_from(["flywheel-router"]).is_err(),
+        "the SRV name is required"
+    );
+}

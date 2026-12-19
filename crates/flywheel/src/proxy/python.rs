@@ -1,5 +1,11 @@
-use super::ProxyError;
-use crate::transport::routes::{NPM_TARBALL_PREFIX, PYTHON_FILES_PREFIX, PYTHON_SIMPLE_PREFIX};
+//! Python Simple Repository API (PEP 503 / PEP 691) protocol adapter:
+//! representation negotiation, sidecar suffix extraction, and HTML/JSON link rewriting.
+
+use super::{MetadataTransform, ProxyError, Transform};
+use crate::transport::{
+    negotiate::{PythonRepresentation, negotiate_python},
+    routes::{PYTHON_FILES_PREFIX, PYTHON_SIMPLE_PREFIX},
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use html_escape::decode_html_entities;
@@ -8,7 +14,30 @@ use serde_json::Value;
 use std::collections::HashSet;
 use url::{Origin, Url};
 
-pub(super) fn rewrite_python_html(
+/// Public download origins that trusted Python indexes point at even when the
+/// index itself lives elsewhere (PyPI's simple index links files.pythonhosted.org).
+pub(super) const DOWNLOAD_ORIGINS: &[&str] = &["https://files.pythonhosted.org"];
+
+/// Negotiates the Simple API representation (`HTML` vs `JSON`) from `Accept`.
+pub(crate) fn simple_transform(path: &str, accept: Option<&str>) -> Option<Transform> {
+    let is_project_page = !path.trim_matches('/').is_empty();
+    let metadata = match negotiate_python(accept)? {
+        PythonRepresentation::Html => MetadataTransform::PythonHtml { is_project_page },
+        PythonRepresentation::Json => MetadataTransform::PythonJson { is_project_page },
+    };
+    Some(Transform::Metadata(metadata))
+}
+
+/// Splits an encoded Python distribution target into `(encoded_url, sidecar_suffix)`
+/// for `.metadata` and `.asc` companion files.
+pub(crate) fn split_encoded_file(encoded: &str) -> (&str, &'static str) {
+    [".metadata", ".asc"]
+        .into_iter()
+        .find_map(|suffix| encoded.strip_suffix(suffix).map(|base| (base, suffix)))
+        .unwrap_or((encoded, ""))
+}
+
+pub(super) fn rewrite_html(
     upstream: &Url,
     is_project_page: bool,
     bytes: &[u8],
@@ -55,7 +84,7 @@ pub(super) fn rewrite_python_html(
         .map_err(|error| ProxyError::Malformed(format!("invalid Python HTML: {error}")))
 }
 
-pub(super) fn rewrite_python_json(
+pub(super) fn rewrite_json(
     upstream: &Url,
     is_project_page: bool,
     bytes: &[u8],
@@ -84,66 +113,6 @@ pub(super) fn rewrite_python_json(
     serde_json::to_vec(&metadata)
         .map(Bytes::from)
         .map_err(|error| ProxyError::Malformed(error.to_string()))
-}
-
-pub(super) fn rewrite_npm(
-    upstream: &Url,
-    bytes: &[u8],
-    allowed: &HashSet<Origin>,
-    public_base: &str,
-) -> Result<Bytes, ProxyError> {
-    let mut metadata: Value = serde_json::from_slice(bytes)
-        .map_err(|error| ProxyError::Malformed(format!("invalid npm metadata: {error}")))?;
-    let tarball_prefix = format!("{public_base}{NPM_TARBALL_PREFIX}");
-    rewrite_npm_dist_tarballs(&mut metadata, upstream, allowed, &tarball_prefix);
-    serde_json::to_vec(&metadata)
-        .map(Bytes::from)
-        .map_err(|error| ProxyError::Malformed(error.to_string()))
-}
-
-/// Rewrites only `dist.tarball` fields on the packument root (version objects)
-/// and on each version entry under `versions`, avoiding accidental mutation of
-/// unrelated JSON fields named `"tarball"`.
-fn rewrite_npm_dist_tarballs(
-    metadata: &mut Value,
-    upstream: &Url,
-    allowed: &HashSet<Origin>,
-    tarball_prefix: &str,
-) {
-    let Some(root) = metadata.as_object_mut() else {
-        return;
-    };
-    if let Some(dist) = root.get_mut("dist") {
-        rewrite_dist_object(dist, upstream, allowed, tarball_prefix);
-    }
-    if let Some(versions) = root.get_mut("versions").and_then(Value::as_object_mut) {
-        for version in versions.values_mut() {
-            if let Some(dist) = version.get_mut("dist") {
-                rewrite_dist_object(dist, upstream, allowed, tarball_prefix);
-            }
-        }
-    }
-}
-
-fn rewrite_dist_object(
-    dist: &mut Value,
-    upstream: &Url,
-    allowed: &HashSet<Origin>,
-    tarball_prefix: &str,
-) {
-    let Some(tarball) = dist.get_mut("tarball") else {
-        return;
-    };
-    if let Some(candidate) = tarball
-        .as_str()
-        .and_then(|candidate| upstream.join(candidate).ok())
-        // A tarball the proxy would refuse to fetch keeps its real URL so the
-        // client goes direct instead of getting a 403.
-        .filter(|candidate| allowed.contains(&candidate.origin()))
-    {
-        let encoded = URL_SAFE_NO_PAD.encode(candidate.as_str());
-        *tarball = Value::String(format!("{tarball_prefix}/{encoded}"));
-    }
 }
 
 fn routed_download_url(route: &str, mut upstream: Url) -> String {

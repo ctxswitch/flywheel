@@ -54,8 +54,8 @@ spec:
         - name: router
           image: {{ include "flywheel.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            - router
+          command:
+            - flywheel-router
           env:
             - name: RUST_LOG
               value: {{ .Values.router.logFilter | quote }}

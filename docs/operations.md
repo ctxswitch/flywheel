@@ -729,11 +729,11 @@ and verify filesystem growth before raising capacity watermarks.
 
 ### Routing behavior
 
-`flywheel router` discovers replicas from DNS SRV records and consistently hashes requests
+`flywheel-router` discovers replicas from DNS SRV records and consistently hashes requests
 to one owner:
 
 ```text
-RUST_LOG=info flywheel router \
+RUST_LOG=info flywheel-router \
   --listen 0.0.0.0:9080 \
   --srv _flywheel._tcp.flywheel-shards.cache.svc.cluster.local
 ```
@@ -871,7 +871,7 @@ spec:
           mountPath: /flywheel-bin
     - name: flywheel-router
       image: ctxsh/flywheel@sha256:<image-digest>
-      args: ["router"]
+      command: ["flywheel-router"]
       restartPolicy: Always
       env:
         - name: RUST_LOG

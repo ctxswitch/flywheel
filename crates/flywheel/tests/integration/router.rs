@@ -1,15 +1,11 @@
 //! End-to-end router tests: a deterministic resolver, real Flywheel backends on
 //! ephemeral ports, and the router forwarding between them over real TCP.
 
-use flywheel::{
-    Flywheel,
-    clock::SystemClock,
-    config::Config,
-    router::{
-        RouterOptions, ShardRouter,
-        discovery::{Resolver, SrvRecord, SrvSnapshot},
-        ring::{Ring, RingMember, key_position},
-    },
+use flywheel::{Flywheel, clock::SystemClock, config::Config};
+use flywheel_router::{
+    RouterOptions, ShardRouter,
+    discovery::{Resolver, SrvRecord, SrvSnapshot},
+    ring::{Ring, RingMember, key_position},
 };
 use sha2::{Digest as _, Sha256};
 use std::{

@@ -1,18 +1,16 @@
-use crate::{
-    config::{
-        Config, DEFAULT_BLOOM_BITS, DEFAULT_CARGO_CRATE_UPSTREAM, DEFAULT_CARGO_INDEX_UPSTREAM,
-        DEFAULT_EMERGENCY_HEADROOM_BYTES, DEFAULT_EXPIRY_SECONDS, DEFAULT_FOREGROUND_CONCURRENCY,
-        DEFAULT_GO_UPSTREAM, DEFAULT_HIGH_WATERMARK_BYTES, DEFAULT_LOW_WATERMARK_BYTES,
-        DEFAULT_MAX_METADATA_BYTES, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_NPM_UPSTREAM,
-        DEFAULT_ORPHAN_SCAN_LIMIT, DEFAULT_PROXY_CONCURRENCY, DEFAULT_PROXY_REVALIDATION_SECONDS,
-        DEFAULT_PYTHON_UPSTREAM, DEFAULT_RECLAIM_BYTE_LIMIT, DEFAULT_RECLAIM_CANDIDATE_LIMIT,
-        DEFAULT_RESERVATION_EXTENT_BYTES, DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
-        DEFAULT_UPSTREAM_READ_TIMEOUT_SECONDS,
-    },
-    router::RouterOptions,
+use crate::config::{
+    Config, DEFAULT_BLOOM_BITS, DEFAULT_CARGO_CRATE_UPSTREAM, DEFAULT_CARGO_INDEX_UPSTREAM,
+    DEFAULT_EMERGENCY_HEADROOM_BYTES, DEFAULT_EXPIRY_SECONDS, DEFAULT_FOREGROUND_CONCURRENCY,
+    DEFAULT_GO_UPSTREAM, DEFAULT_HIGH_WATERMARK_BYTES, DEFAULT_LOW_WATERMARK_BYTES,
+    DEFAULT_MAX_METADATA_BYTES, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_NPM_UPSTREAM,
+    DEFAULT_ORPHAN_SCAN_LIMIT, DEFAULT_PROXY_CONCURRENCY, DEFAULT_PROXY_REVALIDATION_SECONDS,
+    DEFAULT_PYTHON_UPSTREAM, DEFAULT_RECLAIM_BYTE_LIMIT, DEFAULT_RECLAIM_CANDIDATE_LIMIT,
+    DEFAULT_RESERVATION_EXTENT_BYTES, DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_UPSTREAM_READ_TIMEOUT_SECONDS, EvictionConfig, ProxyConfig, StorageConfig,
+    UpstreamConfig,
 };
 use clap::{Args, Parser, Subcommand};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,7 +29,6 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Serve(Box<ServeArgs>),
-    Router(RouterArgs),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -129,72 +126,38 @@ impl ServeArgs {
     /// a field added to `Config` is a compile error here instead of a silent default.
     pub fn config(self) -> Config {
         Config {
-            data_dir: self.data_dir,
-            max_upload_bytes: self.max_upload_bytes,
-            expiry_seconds: self.expiry_seconds,
-            go_upstream: self.go_upstream,
-            python_upstream: self.python_upstream,
-            npm_upstream: self.npm_upstream,
-            cargo_index_upstream: self.cargo_index_upstream,
-            cargo_crate_upstream: self.cargo_crate_upstream,
-            proxy_revalidation_seconds: self.proxy_revalidation_seconds,
-            proxy_concurrency: self.proxy_concurrency,
-            upstream_connect_timeout_seconds: self.upstream_connect_timeout_seconds,
-            upstream_read_timeout_seconds: self.upstream_read_timeout_seconds,
-            max_metadata_bytes: self.max_metadata_bytes,
-            public_url: self.public_url,
-            proxy_allowed_origins: self.proxy_allowed_origins,
+            storage: StorageConfig {
+                data_dir: self.data_dir,
+                max_upload_bytes: self.max_upload_bytes,
+                reservation_extent_bytes: self.reservation_extent_bytes,
+                low_watermark_bytes: self.low_watermark_bytes,
+                high_watermark_bytes: self.high_watermark_bytes,
+                emergency_headroom_bytes: self.emergency_headroom_bytes,
+                orphan_scan_limit: self.orphan_scan_limit,
+            },
+            eviction: EvictionConfig {
+                expiry_seconds: self.expiry_seconds,
+                bloom_bits: self.bloom_bits,
+                reclaim_candidate_limit: self.reclaim_candidate_limit,
+                reclaim_byte_limit: self.reclaim_byte_limit,
+            },
+            proxy: ProxyConfig {
+                upstreams: UpstreamConfig {
+                    go: self.go_upstream,
+                    python: self.python_upstream,
+                    npm: self.npm_upstream,
+                    cargo_index: self.cargo_index_upstream,
+                    cargo_crate: self.cargo_crate_upstream,
+                    allowed_origins: self.proxy_allowed_origins,
+                },
+                revalidation_seconds: self.proxy_revalidation_seconds,
+                concurrency: self.proxy_concurrency,
+                connect_timeout_seconds: self.upstream_connect_timeout_seconds,
+                read_timeout_seconds: self.upstream_read_timeout_seconds,
+                max_metadata_bytes: self.max_metadata_bytes,
+                public_url: self.public_url,
+            },
             foreground_concurrency: self.foreground_concurrency,
-            reservation_extent_bytes: self.reservation_extent_bytes,
-            low_watermark_bytes: self.low_watermark_bytes,
-            high_watermark_bytes: self.high_watermark_bytes,
-            emergency_headroom_bytes: self.emergency_headroom_bytes,
-            bloom_bits: self.bloom_bits,
-            reclaim_candidate_limit: self.reclaim_candidate_limit,
-            reclaim_byte_limit: self.reclaim_byte_limit,
-            orphan_scan_limit: self.orphan_scan_limit,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Args)]
-pub struct RouterArgs {
-    #[arg(long, env = "FLYWHEEL_ROUTER_LISTEN", default_value = "127.0.0.1:9080")]
-    pub listen: SocketAddr,
-    /// SRV name publishing one record per ready shard, e.g.
-    /// `_flywheel._tcp.flywheel-shards.cache.svc.cluster.local`.
-    #[arg(long, env = "FLYWHEEL_ROUTER_SRV")]
-    pub srv: String,
-    /// Upper bound in seconds on the DNS refresh interval regardless of answer TTL.
-    #[arg(long, env = "FLYWHEEL_ROUTER_REFRESH_MAX", default_value_t = 30)]
-    pub refresh_max: u64,
-    /// Consecutive transport failures that eject a backend from the continuum.
-    #[arg(long, env = "FLYWHEEL_ROUTER_FAILURE_LIMIT", default_value_t = 1)]
-    pub failure_limit: u32,
-    /// Seconds an ejected backend stays out of the continuum before retry.
-    #[arg(long, env = "FLYWHEEL_ROUTER_RETRY_TIMEOUT", default_value_t = 30)]
-    pub retry_timeout: u64,
-    /// Seconds to establish a backend connection before the attempt fails.
-    #[arg(long, env = "FLYWHEEL_ROUTER_CONNECT_TIMEOUT", default_value_t = 5)]
-    pub connect_timeout: u64,
-    /// Seconds a response may stall (no bytes read) before the forward fails.
-    /// This bounds inactivity, not total transfer time: large bodies stream for
-    /// as long as they keep making progress.
-    #[arg(long, env = "FLYWHEEL_ROUTER_IDLE_READ_TIMEOUT", default_value_t = 60)]
-    pub idle_read_timeout: u64,
-}
-
-impl RouterArgs {
-    /// Names every `RouterOptions` field explicitly so additions fail to compile here
-    /// instead of silently inheriting a default.
-    pub fn options(self) -> RouterOptions {
-        RouterOptions {
-            srv: self.srv,
-            refresh_max: Duration::from_secs(self.refresh_max),
-            failure_limit: self.failure_limit,
-            retry_timeout: Duration::from_secs(self.retry_timeout),
-            connect_timeout: Duration::from_secs(self.connect_timeout),
-            idle_read_timeout: Duration::from_secs(self.idle_read_timeout),
         }
     }
 }

@@ -1,4 +1,4 @@
-use super::SingleFlight;
+use super::single_flight::SingleFlight;
 use std::sync::Arc;
 use tokio::sync::Notify;
 

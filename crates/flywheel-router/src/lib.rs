@@ -1,4 +1,4 @@
-//! The `flywheel router` routing sidecar/tier: DNS SRV discovery, a consistent-hash
+//! The standalone `flywheel-router` binary: DNS SRV discovery, a consistent-hash
 //! ring, and one-owner request forwarding with twemproxy-style backend ejection.
 //!
 //! The router owns placement only. It derives a versioned routing key from each
@@ -7,6 +7,7 @@
 //! miss for reads, protocol-compatible success for writes) so a backend failure
 //! degrades a build's cache instead of the build.
 
+pub mod cli;
 pub mod discovery;
 mod metrics;
 pub mod ring;
@@ -18,15 +19,6 @@ mod ring_test;
 #[cfg(test)]
 mod router_test;
 
-use crate::{
-    clock::Clock,
-    telemetry::{PrefetchObservation, PrefetchOutcome},
-    transport::{
-        metrics_response, observe_prefetch_body, request_id,
-        routes::{RouteClass, classify_route},
-        shutdown_signal, with_http_tracing,
-    },
-};
 use axum::{
     Json, Router,
     body::Body,
@@ -36,6 +28,13 @@ use axum::{
     routing::get,
 };
 use discovery::{Resolver, RingState, RingStatus};
+use flywheel_common::{
+    clock::{Clock, SystemClock},
+    headers::request_id,
+    http::{metrics_response, observe_prefetch_body, shutdown_signal, with_http_tracing},
+    routes::{RouteClass, classify_route},
+    telemetry::{PrefetchObservation, PrefetchOutcome},
+};
 use metrics::RouterMetrics;
 use ring::RingMember;
 use serde::Serialize;
@@ -116,13 +115,13 @@ impl ShardRouter {
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         options.validate()?;
-        // The client must behave as a transparent hop: no redirect following and no
-        // transparent decompression, so stored zstd bodies pass through untouched.
-        // Timeouts bound progress, never total transfer time: connect_timeout
-        // detects dead backends, read_timeout fails stalled responses.
+        // The client must behave as a transparent hop: no redirect following so
+        // stored zstd bodies pass through untouched (gzip/zstd features are not
+        // enabled on reqwest here). Timeouts bound progress, never total transfer
+        // time: connect_timeout detects dead backends, read_timeout fails stalled
+        // responses.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .no_zstd()
             .connect_timeout(options.connect_timeout)
             .read_timeout(options.idle_read_timeout)
             .user_agent(concat!("flywheel-router/", env!("CARGO_PKG_VERSION")))
@@ -179,7 +178,7 @@ impl ShardRouter {
     }
 }
 
-/// Entry point for the `flywheel router` subcommand.
+/// Entry point for the `flywheel-router` binary.
 pub async fn run(arguments: crate::cli::RouterArgs) -> anyhow::Result<()> {
     let startup = Instant::now();
     let listen = arguments.listen;
@@ -191,7 +190,7 @@ pub async fn run(arguments: crate::cli::RouterArgs) -> anyhow::Result<()> {
     let connect_timeout_seconds = options.connect_timeout.as_secs();
     let idle_read_timeout_seconds = options.idle_read_timeout.as_secs();
     let resolver = Arc::new(discovery::DnsResolver::from_system()?);
-    let router = ShardRouter::new(options, resolver, Arc::new(crate::clock::SystemClock))?;
+    let router = ShardRouter::new(options, resolver, Arc::new(SystemClock))?;
     // Populate initial membership before binding so fresh router pods do not
     // serve avoidable cold misses or 503s while the first SRV lookup runs.
     if let Err(error) = router.refresh_once().await {

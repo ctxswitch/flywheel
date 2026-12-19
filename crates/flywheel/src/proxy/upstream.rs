@@ -1,7 +1,7 @@
 //! Upstream HTTP client, origin allowlisting, and redirect validation for package proxies.
 
-use super::{Protocol, ProxyError};
-use crate::{config::Config, storage::metadata::ReferenceRecord};
+use super::{Protocol, ProxyError, python};
+use crate::{config::ProxyConfig, storage::metadata::ReferenceRecord};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{StatusCode, header};
 use sha2::{Digest as _, Sha256};
@@ -11,10 +11,6 @@ use url::{Origin, Url};
 /// Redirect follows permitted per fetch, matching the limit the reqwest policy
 /// enforced before hops were validated manually.
 const REDIRECT_HOP_LIMIT: usize = 5;
-
-/// Public download origins that trusted indexes point at even when the index
-/// itself lives elsewhere. PyPI's simple index links files.pythonhosted.org.
-const PYTHON_DOWNLOAD_ORIGINS: &[&str] = &["https://files.pythonhosted.org"];
 
 pub(super) struct UpstreamClient {
     client: reqwest::Client,
@@ -90,32 +86,33 @@ impl ProtocolUpstreams {
 }
 
 impl UpstreamClient {
-    pub(super) fn new(config: &Config) -> anyhow::Result<Self> {
+    pub(super) fn new(config: &ProxyConfig) -> anyhow::Result<Self> {
         // Redirects are never followed by the client itself: every hop must pass the
         // same origin validation as the initial URL, so `send_validated` follows them
         // manually. Connect and read timeouts bound stalls rather than total transfer
         // time so large packages can stream for as long as they make progress.
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_seconds))
-            .read_timeout(Duration::from_secs(config.upstream_read_timeout_seconds))
+            .connect_timeout(Duration::from_secs(config.connect_timeout_seconds))
+            .read_timeout(Duration::from_secs(config.read_timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("flywheel/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let shared = config
-            .proxy_allowed_origins
+            .upstreams
+            .allowed_origins
             .iter()
             .map(|entry| Ok(Url::parse(entry)?.origin()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let upstreams = ProtocolUpstreams {
-            go: ProtocolUpstream::new(&config.go_upstream, &shared, &[])?,
+            go: ProtocolUpstream::new(&config.upstreams.go, &shared, &[])?,
             python: ProtocolUpstream::new(
-                &config.python_upstream,
+                &config.upstreams.python,
                 &shared,
-                PYTHON_DOWNLOAD_ORIGINS,
+                python::DOWNLOAD_ORIGINS,
             )?,
-            npm: ProtocolUpstream::new(&config.npm_upstream, &shared, &[])?,
-            cargo_index: ProtocolUpstream::new(&config.cargo_index_upstream, &shared, &[])?,
-            cargo_crate: ProtocolUpstream::new(&config.cargo_crate_upstream, &shared, &[])?,
+            npm: ProtocolUpstream::new(&config.upstreams.npm, &shared, &[])?,
+            cargo_index: ProtocolUpstream::new(&config.upstreams.cargo_index, &shared, &[])?,
+            cargo_crate: ProtocolUpstream::new(&config.upstreams.cargo_crate, &shared, &[])?,
         };
         Ok(Self { client, upstreams })
     }

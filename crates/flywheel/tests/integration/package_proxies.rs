@@ -88,7 +88,7 @@ async fn package_download_streams_through_under_disk_pressure() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.cargo_crate_upstream = format!("{base}/crates/");
+    config.proxy.upstreams.cargo_crate = format!("{base}/crates/");
     let flywheel = Flywheel::open_with_space(
         config,
         Arc::new(flywheel::clock::SystemClock),
@@ -173,11 +173,11 @@ async fn package_adapters_preserve_protocol_payloads_and_rewrite_downloads() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
-    config.python_upstream = format!("{base}/python/");
-    config.npm_upstream = format!("{base}/npm/");
-    config.cargo_index_upstream = format!("{base}/cargo/");
-    config.cargo_crate_upstream = format!("{base}/crates/");
+    config.proxy.upstreams.go = format!("{base}/go/");
+    config.proxy.upstreams.python = format!("{base}/python/");
+    config.proxy.upstreams.npm = format!("{base}/npm/");
+    config.proxy.upstreams.cargo_index = format!("{base}/cargo/");
+    config.proxy.upstreams.cargo_crate = format!("{base}/crates/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let go = call(app.clone(), "/proxy/go/example.com/mod/@v/list").await;
@@ -308,7 +308,7 @@ async fn python_simple_negotiates_json_and_rewrites_distribution_urls() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call_accepting(app.clone(), "/proxy/python/simple/demo/", PYTHON_JSON).await;
@@ -369,7 +369,7 @@ async fn python_simple_honors_accept_preferences_and_caches_each_representation(
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
     let path = "/proxy/python/simple/demo/";
 
@@ -432,7 +432,7 @@ async fn python_html_project_list_routes_to_simple_pages_not_distribution_downlo
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let root = call_accepting(app.clone(), "/proxy/python/simple/", PYTHON_HTML).await;
@@ -504,7 +504,7 @@ async fn npm_negotiates_and_separately_caches_install_and_full_metadata() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.npm_upstream = format!("{base}/npm/");
+    config.proxy.upstreams.npm = format!("{base}/npm/");
     let app = Flywheel::open(config).await.unwrap().router();
     let path = "/proxy/npm/demo";
 
@@ -610,8 +610,8 @@ async fn wildcard_accept_ranges_never_outrank_a_named_representation() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.npm_upstream = format!("{base}/npm/");
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.npm = format!("{base}/npm/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     for (accept, expected) in [
@@ -711,7 +711,7 @@ async fn python_rewritten_files_retain_metadata_signatures_and_provenance() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call_accepting(app.clone(), "/proxy/python/simple/demo/", PYTHON_JSON).await;
@@ -781,7 +781,7 @@ async fn go_proxy_serves_the_complete_read_protocol() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
+    config.proxy.upstreams.go = format!("{base}/go/");
     let app = Flywheel::open(config).await.unwrap().router();
     let module = "/proxy/go/example.com/!demo";
 
@@ -840,7 +840,7 @@ async fn npm_proxy_rewrites_scoped_package_tarballs() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.npm_upstream = format!("{base}/npm/");
+    config.proxy.upstreams.npm = format!("{base}/npm/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call_accepting(app.clone(), "/proxy/npm/@scope%2Fpkg", "application/json").await;
@@ -886,7 +886,7 @@ async fn python_html_rewriting_uses_parsed_anchor_attributes() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call_accepting(app, "/proxy/python/simple/demo/", PYTHON_HTML).await;
@@ -936,7 +936,7 @@ async fn package_cache_keys_separate_metadata_variants_from_download_urls() {
     let (base, server) = serve(upstream).await;
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call_accepting(app.clone(), "/proxy/python/simple/demo/", PYTHON_HTML).await;
@@ -1027,7 +1027,7 @@ async fn redirects_to_disallowed_origins_are_refused() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call(
@@ -1056,7 +1056,7 @@ async fn allowed_redirect_chains_are_followed() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call(
@@ -1106,7 +1106,7 @@ async fn operator_extended_origins_are_fetchable() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.proxy_allowed_origins = vec![mirror_base.clone()];
+    config.proxy.upstreams.allowed_origins = vec![mirror_base.clone()];
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call(
@@ -1136,7 +1136,7 @@ async fn redirect_chains_beyond_the_hop_limit_fail() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.python_upstream = format!("{base}/python/");
+    config.proxy.upstreams.python = format!("{base}/python/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let response = call(
@@ -1167,7 +1167,7 @@ async fn evicted_package_body_refetches_from_upstream_instead_of_returning_404()
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
+    config.proxy.upstreams.go = format!("{base}/go/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let first = call(app.clone(), "/proxy/go/example.com/mod/@v/v1.0.0.zip").await;
@@ -1216,7 +1216,7 @@ async fn adding_allowed_origin_invalidates_cached_rewritten_metadata() {
     let directory = TempDir::new().unwrap();
     {
         let mut config = Config::new(directory.path());
-        config.python_upstream = format!("{index_base}/python/");
+        config.proxy.upstreams.python = format!("{index_base}/python/");
         let app = Flywheel::open(config).await.unwrap().router();
         let before = call(app, "/proxy/python/simple/demo/").await;
         assert_eq!(before.status(), StatusCode::OK);
@@ -1233,8 +1233,8 @@ async fn adding_allowed_origin_invalidates_cached_rewritten_metadata() {
 
     {
         let mut config = Config::new(directory.path());
-        config.python_upstream = format!("{index_base}/python/");
-        config.proxy_allowed_origins = vec![cdn_base.clone()];
+        config.proxy.upstreams.python = format!("{index_base}/python/");
+        config.proxy.upstreams.allowed_origins = vec![cdn_base.clone()];
         let app = Flywheel::open(config).await.unwrap().router();
         let after = call(app, "/proxy/python/simple/demo/").await;
         assert_eq!(after.status(), StatusCode::OK);
@@ -1290,8 +1290,8 @@ async fn passthrough_stream_holds_proxy_and_foreground_permits_until_drained() {
     // FullDisk forces UpstreamStream passthrough.
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
-    config.proxy_concurrency = 1;
+    config.proxy.upstreams.go = format!("{base}/go/");
+    config.proxy.concurrency = 1;
     config.foreground_concurrency = 2;
     let app = Flywheel::open_with_space(
         config,
@@ -1336,7 +1336,7 @@ async fn cold_package_fetch_does_not_count_as_cache_hit() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
+    config.proxy.upstreams.go = format!("{base}/go/");
     let app = Flywheel::open(config).await.unwrap().router();
 
     let cold = call(app.clone(), "/proxy/go/example.com/metric/@v/v1.0.0.zip").await;
@@ -1409,8 +1409,8 @@ async fn evicted_etag_package_refetches_instead_of_looping_on_304() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
-    config.proxy_revalidation_seconds = 0;
+    config.proxy.upstreams.go = format!("{base}/go/");
+    config.proxy.revalidation_seconds = 0;
     let app = Flywheel::open(config).await.unwrap().router();
 
     let first = call(app.clone(), "/proxy/go/example.com/etag/@v/v1.0.0.zip").await;
@@ -1458,8 +1458,8 @@ async fn public_url_overrides_host_and_npm_only_rewrites_dist_tarball() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.npm_upstream = format!("{base}/npm/");
-    config.public_url = Some("https://cache.internal:8443/".to_owned());
+    config.proxy.upstreams.npm = format!("{base}/npm/");
+    config.proxy.public_url = Some("https://cache.internal:8443/".to_owned());
     let app = Flywheel::open(config).await.unwrap().router();
 
     let cargo_config: Value = serde_json::from_slice(
@@ -1515,9 +1515,9 @@ async fn proxy_enforces_prefix_containment_metadata_limits_and_cached_ranges() {
 
     let directory = TempDir::new().unwrap();
     let mut config = Config::new(directory.path());
-    config.go_upstream = format!("{base}/go/");
-    config.npm_upstream = format!("{base}/npm/");
-    config.max_metadata_bytes = 256;
+    config.proxy.upstreams.go = format!("{base}/go/");
+    config.proxy.upstreams.npm = format!("{base}/npm/");
+    config.proxy.max_metadata_bytes = 256;
     let app = Flywheel::open(config).await.unwrap().router();
 
     // Escaping `/go/` to `/secret` on the same origin must be refused.

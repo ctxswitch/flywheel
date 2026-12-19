@@ -256,6 +256,7 @@ dependencies = [
  "axum",
  "base64",
  "clap",
+ "flywheel-common",
  "futures-util",
  "hex",
  "reqwest",
@@ -647,9 +648,10 @@ dependencies = [
  "cacheprog",
  "clap",
  "dashmap",
+ "flywheel-common",
+ "flywheel-router",
  "futures-util",
  "hex",
- "hickory-resolver",
  "html-escape",
  "http",
  "lol_html",
@@ -667,11 +669,48 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
+ "tracing",
+ "ulid",
+ "url",
+]
+
+[[package]]
+name = "flywheel-common"
+version = "0.1.1"
+dependencies = [
+ "axum",
+ "futures-util",
+ "http",
+ "prometheus",
+ "tokio",
+ "tokio-util",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "ulid",
- "url",
+]
+
+[[package]]
+name = "flywheel-router"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "flywheel-common",
+ "hex",
+ "hickory-resolver",
+ "http",
+ "prometheus",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2543,7 +2582,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
 dependencies = [
  "rand 0.9.5",
- "serde",
  "web-time",
 ]
 

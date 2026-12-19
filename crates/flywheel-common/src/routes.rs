@@ -3,23 +3,23 @@ use std::borrow::Cow;
 
 /// Shared HTTP route prefixes emitted by proxy metadata rewriters and matched by
 /// HTTP transport handlers.
-pub(crate) const PYTHON_SIMPLE_PREFIX: &str = "/proxy/python/simple";
-pub(crate) const PYTHON_FILES_PREFIX: &str = "/proxy/python/files";
-pub(crate) const NPM_TARBALL_SUBPATH: &str = "-/tarball/";
-pub(crate) const NPM_TARBALL_PREFIX: &str = "/proxy/npm/-/tarball";
-pub(crate) const CARGO_CRATES_PREFIX: &str = "/proxy/cargo/crates";
+pub const PYTHON_SIMPLE_PREFIX: &str = "/proxy/python/simple";
+pub const PYTHON_FILES_PREFIX: &str = "/proxy/python/files";
+pub const NPM_TARBALL_SUBPATH: &str = "-/tarball/";
+pub const NPM_TARBALL_PREFIX: &str = "/proxy/npm/-/tarball";
+pub const CARGO_CRATES_PREFIX: &str = "/proxy/cargo/crates";
 
-/// How a route degrades when no owner can serve it: build-cache traffic fails
-/// open, everything else surfaces an upstream error.
+/// How a route degrades when no owner can serve it: best-effort build-cache
+/// traffic fails open, everything else surfaces an upstream error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteClass {
+pub enum RouteClass {
     BuildCacheRead,
     BuildCacheWrite,
     Passthrough,
 }
 
 impl RouteClass {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::BuildCacheRead => "build_cache_read",
             Self::BuildCacheWrite => "build_cache_write",
@@ -29,10 +29,10 @@ impl RouteClass {
 }
 
 /// The canonical semantic identity and degradation class derived from a data route
-/// path. Shared by server request spans (`transport/http`) and consistent-hash
-/// placement (`router`) so the two can never drift.
+/// path. Shared by server request spans (`flywheel`) and consistent-hash
+/// placement (`flywheel-router`) so the two can never drift.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct RouteIdentity<'a> {
+pub struct RouteIdentity<'a> {
     pub kind: &'a str,
     pub id: Cow<'a, str>,
     pub class: RouteClass,
@@ -44,7 +44,7 @@ pub(crate) struct RouteIdentity<'a> {
 /// The method never contributes to `(kind, id)` — `GET`, `HEAD`, and `PUT` for one
 /// object select the same owner — it only picks the degradation class for
 /// build-cache routes.
-pub(crate) fn classify_route<'a>(method: &Method, path: &'a str) -> Option<RouteIdentity<'a>> {
+pub fn classify_route<'a>(method: &Method, path: &'a str) -> Option<RouteIdentity<'a>> {
     let segments: Vec<&'a str> = path.trim_start_matches('/').split('/').collect();
     let (kind, id) = match segments.as_slice() {
         ["artifacts", _algorithm, digest] => ("artifact", Cow::Borrowed(*digest)),
