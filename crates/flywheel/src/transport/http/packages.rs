@@ -3,11 +3,8 @@ use super::{
     body_with_permit, busy_response,
 };
 use crate::{
-    proxy::{Protocol, ProxyError, ProxyOutcome, Transform},
-    transport::{
-        joined_header,
-        routes::{CARGO_CRATES_PREFIX, NPM_TARBALL_SUBPATH},
-    },
+    proxy::{Protocol, ProxyError, ProxyOutcome, Transform, cargo, go, npm, python},
+    transport::joined_header,
 };
 use axum::{
     Json,
@@ -41,16 +38,13 @@ pub(super) async fn go(
     Path(path): Path<ProxyPath>,
     headers: HeaderMap,
 ) -> Response {
-    fetch(
-        &state,
-        Protocol::Go,
-        &path.path,
-        Transform::None,
-        &headers,
-        None,
-        false,
-    )
-    .await
+    let Some(permit) = acquire_foreground(&state) else {
+        return busy_response();
+    };
+    match go::fetch(&state.proxy, &path.path).await {
+        Ok(outcome) => outcome_response(outcome, &headers, false, permit).await,
+        Err(error) => proxy_failure(error),
+    }
 }
 
 pub(super) async fn python_simple(
@@ -70,7 +64,7 @@ pub(super) async fn python_simple_root(
 
 async fn fetch_python_simple(state: &Arc<AppState>, path: &str, headers: &HeaderMap) -> Response {
     let accept = joined_header(headers, header::ACCEPT);
-    let Some(transform) = Transform::python_simple(path, accept.as_deref()) else {
+    let Some(transform) = python::simple_transform(path, accept.as_deref()) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
     fetch(
@@ -90,14 +84,7 @@ pub(super) async fn python_file(
     Path(path): Path<EncodedPath>,
     headers: HeaderMap,
 ) -> Response {
-    let (encoded, suffix) = [".metadata", ".asc"]
-        .into_iter()
-        .find_map(|suffix| {
-            path.encoded
-                .strip_suffix(suffix)
-                .map(|encoded| (encoded, suffix))
-        })
-        .unwrap_or((&path.encoded, ""));
+    let (encoded, suffix) = python::split_encoded_file(&path.encoded);
     fetch_encoded(&state, Protocol::Python, encoded, suffix, &headers).await
 }
 
@@ -106,11 +93,11 @@ pub(super) async fn npm(
     Path(path): Path<ProxyPath>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(encoded) = path.path.strip_prefix(NPM_TARBALL_SUBPATH) {
+    if let Some(encoded) = npm::strip_tarball_subpath(&path.path) {
         return fetch_encoded(&state, Protocol::Npm, encoded, "", &headers).await;
     }
     let accept = joined_header(&headers, header::ACCEPT);
-    let Some(transform) = Transform::npm_metadata(accept.as_deref()) else {
+    let Some(transform) = npm::metadata_transform(accept.as_deref()) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
     let Some(public_base) = state.proxy.resolve_public_base(&headers) else {
@@ -152,12 +139,7 @@ pub(super) async fn cargo_config(
     let Some(public_base) = state.proxy.resolve_public_base(&headers) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    Json(serde_json::json!({
-        "dl": format!("{public_base}{CARGO_CRATES_PREFIX}"),
-        "api": null,
-        "auth-required": false,
-    }))
-    .into_response()
+    Json(cargo::config_json(&public_base)).into_response()
 }
 
 pub(super) async fn cargo_crate(
@@ -165,34 +147,15 @@ pub(super) async fn cargo_crate(
     Path(path): Path<CargoCratePath>,
     headers: HeaderMap,
 ) -> Response {
-    fetch_cargo_crate(&state, &path.name, &path.version, &headers).await
-}
-
-fn valid_cargo_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && !segment.contains('/')
-        && !segment.contains('\\')
-        && !segment.contains("..")
-}
-
-async fn fetch_cargo_crate(
-    state: &Arc<AppState>,
-    name: &str,
-    version: &str,
-    headers: &HeaderMap,
-) -> Response {
-    if !valid_cargo_segment(name) || !valid_cargo_segment(version) {
+    let Some(download_path) = cargo::crate_download_path(&path.name, &path.version) else {
         return StatusCode::BAD_REQUEST.into_response();
-    }
-    let path = format!("{name}/{name}-{version}.crate");
+    };
     fetch(
-        state,
+        &state,
         Protocol::CargoCrate,
-        &path,
+        &download_path,
         Transform::None,
-        headers,
+        &headers,
         None,
         false,
     )

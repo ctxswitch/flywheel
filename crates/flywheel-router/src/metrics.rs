@@ -1,4 +1,4 @@
-use crate::telemetry::{
+use flywheel_common::telemetry::{
     PrefetchOutcome, PrefetchRecorder, encode_registry, histogram, int_counter, int_gauge,
     saturating_i64, transfer_buckets,
 };

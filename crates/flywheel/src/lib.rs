@@ -1,16 +1,16 @@
 mod artifact;
 pub mod cache;
 pub mod cli;
-pub mod clock;
 pub mod config;
 mod proxy;
 mod reference;
 #[cfg(test)]
 mod reference_test;
-pub mod router;
 mod storage;
 pub mod telemetry;
 mod transport;
+
+pub use flywheel_common::clock;
 
 use cache::{CacheDependencies, CacheService, FreeSpace, SpaceLedger, StatvfsFreeSpace};
 use clock::{Clock, SystemClock};
@@ -51,11 +51,11 @@ impl Flywheel {
         free_space: Arc<dyn FreeSpace>,
     ) -> anyhow::Result<Self> {
         config.validate()?;
-        tokio::fs::create_dir_all(&config.data_dir).await?;
-        let metadata = RocksMetadata::open(config.data_dir.join("metadata")).await?;
+        tokio::fs::create_dir_all(&config.storage.data_dir).await?;
+        let metadata = RocksMetadata::open(config.storage.data_dir.join("metadata")).await?;
         let files = ArtifactFiles::open(
-            config.data_dir.join("artifacts"),
-            config.reservation_extent_bytes,
+            config.storage.data_dir.join("artifacts"),
+            config.storage.reservation_extent_bytes,
         )
         .await?;
         let metrics = Arc::new(Metrics::new(config.foreground_concurrency)?);
@@ -73,7 +73,7 @@ impl Flywheel {
         let proxy = Arc::new(ProxyService::new(
             Arc::clone(&cache),
             Arc::clone(&clock),
-            &config,
+            &config.proxy,
         )?);
         let foreground = Arc::new(tokio::sync::Semaphore::new(config.foreground_concurrency));
         Ok(Self {
@@ -196,5 +196,5 @@ async fn maintenance_worker(flywheel: Arc<Flywheel>, cancellation: CancellationT
 }
 
 fn default_free_space(config: &Config) -> Arc<dyn FreeSpace> {
-    Arc::new(StatvfsFreeSpace::new(config.data_dir.clone()))
+    Arc::new(StatvfsFreeSpace::new(config.storage.data_dir.clone()))
 }

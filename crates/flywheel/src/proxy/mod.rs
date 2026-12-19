@@ -1,4 +1,8 @@
-mod rewrite;
+pub(crate) mod cargo;
+pub(crate) mod go;
+pub(crate) mod npm;
+pub(crate) mod python;
+mod single_flight;
 mod upstream;
 
 #[cfg(test)]
@@ -10,22 +14,18 @@ use crate::{
         PublishRequest, ReferenceBinding, StoredEncoding,
     },
     clock::Clock,
-    config::Config,
+    config::ProxyConfig,
     reference::ReferenceKey,
     storage::metadata::ReferenceRecord,
-    transport::{
-        content_length, header_string,
-        negotiate::{PythonRepresentation, negotiate_npm, negotiate_python},
-    },
+    transport::{content_length, header_string},
 };
 use bytes::{Bytes, BytesMut};
-use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, stream};
 use http::{HeaderMap, StatusCode, header};
-use rewrite::{rewrite_npm, rewrite_python_html, rewrite_python_json};
 use sha2::{Digest as _, Sha256};
-use std::{convert::Infallible, hash::Hash, pin::Pin, sync::Arc};
-use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
+use single_flight::SingleFlight;
+use std::{convert::Infallible, pin::Pin, sync::Arc};
+use tokio::sync::Semaphore;
 use upstream::UpstreamClient;
 use url::Url;
 
@@ -56,20 +56,6 @@ pub enum Transform {
 }
 
 impl Transform {
-    pub fn python_simple(path: &str, accept: Option<&str>) -> Option<Self> {
-        let is_project_page = !path.trim_matches('/').is_empty();
-        let metadata = match negotiate_python(accept)? {
-            PythonRepresentation::Html => MetadataTransform::PythonHtml { is_project_page },
-            PythonRepresentation::Json => MetadataTransform::PythonJson { is_project_page },
-        };
-        Some(Self::Metadata(metadata))
-    }
-
-    pub fn npm_metadata(accept: Option<&str>) -> Option<Self> {
-        negotiate_npm(accept)
-            .map(|abbreviated| Self::Metadata(MetadataTransform::Npm { abbreviated }))
-    }
-
     fn upstream_accept(&self) -> Option<&'static str> {
         match self {
             Self::Metadata(MetadataTransform::PythonHtml { .. }) => {
@@ -145,7 +131,7 @@ impl ProxyService {
     pub fn new(
         cache: Arc<CacheService>,
         clock: Arc<dyn Clock>,
-        config: &Config,
+        config: &ProxyConfig,
     ) -> anyhow::Result<Self> {
         let upstream = UpstreamClient::new(config)?;
         let public_url = config
@@ -156,10 +142,10 @@ impl ProxyService {
             cache,
             clock,
             upstream,
-            ttl: config.proxy_revalidation_seconds,
+            ttl: config.revalidation_seconds,
             max_metadata_bytes: config.max_metadata_bytes,
             public_url,
-            concurrency: Arc::new(Semaphore::new(config.proxy_concurrency)),
+            concurrency: Arc::new(Semaphore::new(config.concurrency)),
             requests: SingleFlight::new(),
         })
     }
@@ -439,21 +425,21 @@ impl ProxyService {
         public_prefix: &str,
     ) -> Result<Bytes, ProxyError> {
         match transform {
-            MetadataTransform::PythonHtml { is_project_page } => rewrite_python_html(
+            MetadataTransform::PythonHtml { is_project_page } => python::rewrite_html(
                 upstream,
                 *is_project_page,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Python),
                 public_prefix,
             ),
-            MetadataTransform::PythonJson { is_project_page } => rewrite_python_json(
+            MetadataTransform::PythonJson { is_project_page } => python::rewrite_json(
                 upstream,
                 *is_project_page,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Python),
                 public_prefix,
             ),
-            MetadataTransform::Npm { .. } => rewrite_npm(
+            MetadataTransform::Npm { .. } => npm::rewrite_metadata(
                 upstream,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Npm),
@@ -569,75 +555,6 @@ fn proxy_reference(
         protocol,
         digest: hex::encode(digest.finalize()),
     }
-}
-
-/// Keyed async mutex table that removes a key's entry once the last holder or waiter
-/// drops, keeping the map bounded across the process lifetime.
-pub(super) struct SingleFlight<K: Eq + Hash> {
-    locks: DashMap<K, Arc<Mutex<()>>>,
-}
-
-impl<K: Eq + Hash> SingleFlight<K> {
-    pub(super) fn new() -> Self {
-        Self {
-            locks: DashMap::new(),
-        }
-    }
-
-    pub(super) async fn lock(&self, key: K) -> FlightGuard<'_, K>
-    where
-        K: Clone,
-    {
-        let lock = Arc::clone(
-            self.locks
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .value(),
-        );
-        // Arm map cleanup before awaiting so even a cancelled waiter drops its Arc
-        // and removes the map entry if it was the last reference.
-        let mut entry = EntryGuard {
-            locks: &self.locks,
-            key,
-            lock: Some(lock),
-        };
-        let guard = Arc::clone(entry.lock.as_ref().expect("lock present"))
-            .lock_owned()
-            .await;
-        // Transfer the sole request-side Arc to `OwnedMutexGuard` so dropping `guard`
-        // before `_entry` leaves `strong_count == 1` whenever no other waiter exists.
-        entry.lock = None;
-        FlightGuard {
-            _guard: guard,
-            _entry: entry,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn contains(&self, key: &K) -> bool {
-        self.locks.contains_key(key)
-    }
-}
-
-struct EntryGuard<'a, K: Eq + Hash> {
-    locks: &'a DashMap<K, Arc<Mutex<()>>>,
-    key: K,
-    lock: Option<Arc<Mutex<()>>>,
-}
-
-impl<K: Eq + Hash> Drop for EntryGuard<'_, K> {
-    fn drop(&mut self) {
-        drop(self.lock.take());
-        self.locks
-            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
-    }
-}
-
-/// Active single-flight section. Rust drops struct fields in declaration order, so
-/// `_guard` releases the mutex and its `Arc` before `_entry` checks `strong_count == 1`.
-pub(super) struct FlightGuard<'a, K: Eq + Hash> {
-    _guard: OwnedMutexGuard<()>,
-    _entry: EntryGuard<'a, K>,
 }
 
 #[derive(Debug, thiserror::Error)]

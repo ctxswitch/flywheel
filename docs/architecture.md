@@ -305,10 +305,10 @@ read or eviction.
 
 ## Scaled deployment boundary
 
-The optional `flywheel router` places request traffic across replicas with a consistent
-hash derived from the route's semantic identity. Raw artifacts and Bazel CAS objects with
-the same digest select the same owner. The router does not replicate data or retry a failed
-request on a new owner.
+The optional standalone `flywheel-router` binary places request traffic across replicas with
+a consistent hash derived from the route's semantic identity. Raw artifacts and Bazel CAS
+objects with the same digest select the same owner. The router does not replicate data or
+retry a failed request on a new owner.
 
 When no owner is available, build-cache reads degrade to misses and best-effort build-cache
 writes (generic HTTP and Bazel action cache) degrade to successful bypasses. Raw artifacts,
@@ -320,16 +320,17 @@ ring membership must be monitored separately.
 
 | Area | Primary source |
 | --- | --- |
-| Process wiring and startup | `crates/flywheel/src/lib.rs`, `crates/flywheel/src/main.rs` |
-| HTTP API, negotiation, and route classification | `crates/flywheel/src/transport/http/`, `crates/flywheel/src/transport/negotiate.rs`, `crates/flywheel/src/transport/routes.rs` |
-| Cache workflow and maintenance | `crates/flywheel/src/cache/service.rs` |
+| Shared clock, headers, routes, HTTP/telemetry plumbing | `crates/flywheel-common/src/` |
+| Process wiring, CLI, and nested configuration | `crates/flywheel/src/lib.rs`, `crates/flywheel/src/main.rs`, `crates/flywheel/src/config.rs` |
+| HTTP API and RFC 9110 negotiation | `crates/flywheel/src/transport/http/`, `crates/flywheel/src/transport/negotiate.rs` |
+| Cache publication, lookup, and maintenance | `crates/flywheel/src/cache/service/` |
 | Capacity accounting | `crates/flywheel/src/cache/space.rs` |
 | Recency tracking | `crates/flywheel/src/cache/recent_use.rs` |
 | Transition stripes | `crates/flywheel/src/cache/stripes.rs` |
 | Artifact filesystem and reservations | `crates/flywheel/src/storage/local/artifact_files.rs`, `crates/flywheel/src/storage/local/reservation.rs` |
 | RocksDB schema and transitions | `crates/flywheel/src/storage/metadata/rocksdb.rs` |
 | Record encoding | `crates/flywheel/src/storage/records.rs` |
-| Package proxy | `crates/flywheel/src/proxy/`, `crates/flywheel/src/transport/http/packages.rs` |
-| Scaled shard router | `crates/flywheel/src/router/` |
-| Go cache helper and session manifest | `crates/cacheprog/src/` |
-| Telemetry and prefetch observation | `crates/flywheel/src/telemetry.rs` |
+| Package proxy and per-protocol adapters | `crates/flywheel/src/proxy/` (`go.rs`, `python.rs`, `npm.rs`, `cargo.rs`, `upstream.rs`, `single_flight.rs`) |
+| Standalone shard router | `crates/flywheel-router/src/` |
+| Standalone Go cache helper and session manifest | `crates/cacheprog/src/` |
+| Shard metrics | `crates/flywheel/src/telemetry.rs` |

@@ -6,10 +6,8 @@
 //! eject a member from the continuum until its retry deadline, while discovery
 //! rebuilds preserve that bookkeeping for member IDs that remain discovered.
 
-use crate::{
-    clock::Clock,
-    router::ring::{Ring, RingMember},
-};
+use crate::ring::{Ring, RingMember};
+use flywheel_common::clock::Clock;
 use hickory_resolver::{
     TokioResolver,
     net::{DnsError, NetError},

@@ -1,18 +1,9 @@
 //! HTTP build-cache client helpers and telemetry header constants.
 
-/// Telemetry-only header naming why a request was sent. The shard and router
-/// count speculative prefetch traffic separately from foreground traffic; the header
-/// never changes routing, admission, or the response.
-///
-/// Mirrored in `flywheel::telemetry` to keep `cacheprog` independent of the server
-/// crate; parity is enforced by `cacheprog_prefetch_headers_match_flywheel_telemetry`.
-pub const REQUEST_PURPOSE_HEADER: &str = "x-flywheel-request-purpose";
-pub const REQUEST_PURPOSE_PREFETCH: &str = "prefetch";
-pub const REQUEST_PREFETCH_CONCURRENCY_HEADER: &str = "x-flywheel-prefetch-concurrency";
-/// Telemetry-only correlation label attached to prefetch object requests. The
-/// value is the manifest key of the session being prefetched and never affects
-/// routing or cache identity.
-pub const REQUEST_SESSION_HEADER: &str = "x-flywheel-session";
+pub use flywheel_common::headers::{
+    REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
+    REQUEST_SESSION_HEADER,
+};
 
 pub(crate) fn go_action_key(action: &str) -> String {
     format!("go-{action}")

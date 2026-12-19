@@ -26,7 +26,7 @@ No external database or object store is required.
 - Generic build-cache, Bazel action-cache, and package-proxy entries are best effort.
 - Flywheel serves plain, unauthenticated HTTP; TLS termination and access control belong
   at the deployment network boundary.
-- The optional shard router (`flywheel router`) distributes traffic across independent shards.
+- The optional standalone shard router (`flywheel-router`) distributes traffic across independent shards.
 
 Flywheel is a cache, not a system of record. Every client must be able to regenerate or
 refetch missing data.
@@ -77,8 +77,8 @@ go build ./...
 `cacheprog` maintains a verified local object cache and supports session-based prefetching:
 it fetches the session manifest with one plain cache GET of its derived key and warms its
 local cache with bounded parallel cache GETs, one per distinct output. Against replicated
-shards, point `--url` at either the shared `flywheel router` Service or a pod-local
-`flywheel router` sidecar, which routes the manifest GET and each download to the shard
+shards, point `--url` at either the shared `flywheel-router` Service or a pod-local
+`flywheel-router` sidecar, which routes the manifest GET and each download to the shard
 that owns it.
 Use `--ephemeral-cache` to prevent reuse by later processes. Persistent local directories
 and Kubernetes `hostPath` mounts are documented in the

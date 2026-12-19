@@ -1,8 +1,8 @@
 # Flywheel Helm chart
 
 This chart deploys independent Flywheel cache shards as a StatefulSet and publishes their
-ready Pod identities through a headless Service. It can also deploy a shared `flywheel
-router` tier, or leave routing to routers that run beside client workloads.
+ready Pod identities through a headless Service. It can also deploy a shared `flywheel-router`
+tier, or leave routing to routers that run beside client workloads.
 
 ## Requirements
 

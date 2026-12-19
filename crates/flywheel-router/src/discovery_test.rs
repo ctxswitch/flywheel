@@ -2,7 +2,7 @@ use super::discovery::{
     Resolver, RingState, SrvRecord, SrvSnapshot, canonical_member_id, refresh_once,
 };
 use super::ring::RingMember;
-use crate::clock::Clock;
+use flywheel_common::clock::Clock;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{

@@ -4,6 +4,7 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DESTDIR ?=
 RELEASE_BINARY ?= target/release/flywheel
+ROUTER_RELEASE_BINARY ?= target/release/flywheel-router
 CACHEPROG_RELEASE_BINARY ?= target/release/cacheprog
 
 UNAME_S := $(shell uname -s)
@@ -30,6 +31,7 @@ release: ## Build the optimized production binaries from the locked dependency g
 install: release ## Install the production binaries (PREFIX=/usr/local by default).
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
 	$(INSTALL) -m 0755 "$(RELEASE_BINARY)" "$(DESTDIR)$(BINDIR)/flywheel"
+	$(INSTALL) -m 0755 "$(ROUTER_RELEASE_BINARY)" "$(DESTDIR)$(BINDIR)/flywheel-router"
 	$(INSTALL) -m 0755 "$(CACHEPROG_RELEASE_BINARY)" "$(DESTDIR)$(BINDIR)/cacheprog"
 
 check: ## Type-check all targets without producing binaries.

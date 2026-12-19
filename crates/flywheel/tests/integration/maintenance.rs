@@ -64,10 +64,10 @@ async fn status(app: axum::Router, request: Request<Body>) -> StatusCode {
 // only the soft deadline and recency filter decide reclamation.
 fn spacious(directory: &TempDir, expiry_seconds: u64) -> Config {
     let mut config = Config::new(directory.path());
-    config.expiry_seconds = expiry_seconds;
-    config.low_watermark_bytes = 1024;
-    config.high_watermark_bytes = 2048;
-    config.emergency_headroom_bytes = 0;
+    config.eviction.expiry_seconds = expiry_seconds;
+    config.storage.low_watermark_bytes = 1024;
+    config.storage.high_watermark_bytes = 2048;
+    config.storage.emergency_headroom_bytes = 0;
     config
 }
 
@@ -230,12 +230,12 @@ async fn disk_pressure_evicts_oldest_first_ignoring_heat() {
     // Start with ample space so both publications reserve and commit successfully.
     let space = Arc::new(ManualFreeSpace::new(1 << 40));
     let mut config = Config::new(directory.path());
-    config.expiry_seconds = 1_000_000; // never deadline-expire during the test
-    config.low_watermark_bytes = 4096;
-    config.high_watermark_bytes = 8192;
-    config.emergency_headroom_bytes = 0;
-    config.reservation_extent_bytes = 16;
-    config.reclaim_byte_limit = 8; // only enough headroom to evict one 8-byte body
+    config.eviction.expiry_seconds = 1_000_000; // never deadline-expire during the test
+    config.storage.low_watermark_bytes = 4096;
+    config.storage.high_watermark_bytes = 8192;
+    config.storage.emergency_headroom_bytes = 0;
+    config.storage.reservation_extent_bytes = 16;
+    config.eviction.reclaim_byte_limit = 8; // only enough headroom to evict one 8-byte body
     let flywheel = Flywheel::open_with_space(config, clock.clone(), space.clone())
         .await
         .unwrap();
@@ -288,7 +288,7 @@ async fn write_pressure_bypasses_build_cache_and_rejects_raw() {
     // No free space at all: every reservation fails immediately.
     let space = Arc::new(ManualFreeSpace::new(0));
     let mut config = Config::new(directory.path());
-    config.emergency_headroom_bytes = 0;
+    config.storage.emergency_headroom_bytes = 0;
     let flywheel = Flywheel::open_with_space(config, clock, space)
         .await
         .unwrap();
@@ -337,10 +337,10 @@ async fn compressed_expansion_never_exceeds_reserved_capacity() {
     // The logical body fits in one byte, but even the smallest zstd frame does not.
     let space = Arc::new(ManualFreeSpace::new(1));
     let mut config = Config::new(directory.path());
-    config.emergency_headroom_bytes = 0;
-    config.low_watermark_bytes = 0;
-    config.high_watermark_bytes = 0;
-    config.reservation_extent_bytes = 1;
+    config.storage.emergency_headroom_bytes = 0;
+    config.storage.low_watermark_bytes = 0;
+    config.storage.high_watermark_bytes = 0;
+    config.storage.reservation_extent_bytes = 1;
     let flywheel = Flywheel::open_with_space(config, clock, space)
         .await
         .unwrap();
@@ -369,10 +369,10 @@ async fn duplicate_publication_does_not_spend_capacity_twice() {
     let clock = Arc::new(ManualClock::new(5_000));
     let space = Arc::new(ManualFreeSpace::new(10));
     let mut config = Config::new(directory.path());
-    config.emergency_headroom_bytes = 0;
-    config.low_watermark_bytes = 0;
-    config.high_watermark_bytes = 0;
-    config.reservation_extent_bytes = 5;
+    config.storage.emergency_headroom_bytes = 0;
+    config.storage.low_watermark_bytes = 0;
+    config.storage.high_watermark_bytes = 0;
+    config.storage.reservation_extent_bytes = 5;
     let flywheel = Flywheel::open_with_space(config, clock, space)
         .await
         .unwrap();
@@ -440,7 +440,7 @@ async fn pressure_burst_preserves_recency_of_surviving_hot_artifact() {
         1 << 40,
     ]))));
     let mut config = spacious(&directory, 10);
-    config.reclaim_byte_limit = 8;
+    config.eviction.reclaim_byte_limit = 8;
     let flywheel = Flywheel::open_with_space(config, clock.clone(), space)
         .await
         .unwrap();
