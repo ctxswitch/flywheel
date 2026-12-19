@@ -1,7 +1,7 @@
 //! The frozen v1 routing contract: versioned routing-key encoding and the Ketama-style
 //! consistent-hash continuum.
 //!
-//! Every agent instance must derive identical placement from identical membership, so
+//! Every router instance must derive identical placement from identical membership, so
 //! the encoding, hash, virtual-node count, and sort order here are load-bearing wire
 //! contract, not implementation detail. The fixed vectors in the tests below pin them.
 
@@ -57,7 +57,7 @@ pub struct Ring {
 
 impl Ring {
     /// Builds the continuum. Input order is insignificant: members are sorted and
-    /// deduplicated by ID first, so every agent converges on the same ring.
+    /// deduplicated by ID first, so every router converges on the same ring.
     pub fn new(mut members: Vec<RingMember>) -> Self {
         members.sort_by(|a, b| a.id.cmp(&b.id));
         members.dedup_by(|a, b| a.id == b.id);

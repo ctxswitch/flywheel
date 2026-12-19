@@ -1,15 +1,15 @@
-//! End-to-end agent tests: a deterministic resolver, real Flywheel backends on
-//! ephemeral ports, and the agent forwarding between them over real TCP.
+//! End-to-end router tests: a deterministic resolver, real Flywheel backends on
+//! ephemeral ports, and the router forwarding between them over real TCP.
 
 use flywheel::{
     Flywheel,
-    agent::{
-        Agent, AgentOptions,
+    clock::SystemClock,
+    config::Config,
+    router::{
+        RouterOptions, ShardRouter,
         discovery::{Resolver, SrvRecord, SrvSnapshot},
         ring::{Ring, RingMember, key_position},
     },
-    clock::SystemClock,
-    config::Config,
 };
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -93,48 +93,48 @@ impl Resolver for TestResolver {
     }
 }
 
-struct AgentHarness {
+struct RouterHarness {
     base: String,
-    agent: Agent,
+    router: ShardRouter,
     _task: tokio::task::JoinHandle<()>,
 }
 
-async fn spawn_agent(resolver: Arc<TestResolver>) -> AgentHarness {
-    spawn_agent_with_failure_limit(resolver, 1).await
+async fn spawn_router(resolver: Arc<TestResolver>) -> RouterHarness {
+    spawn_router_with_failure_limit(resolver, 1).await
 }
 
-async fn spawn_agent_with_failure_limit(
+async fn spawn_router_with_failure_limit(
     resolver: Arc<TestResolver>,
     failure_limit: u32,
-) -> AgentHarness {
-    let agent = Agent::new(
-        AgentOptions {
+) -> RouterHarness {
+    let router = ShardRouter::new(
+        RouterOptions {
             srv: "_flywheel._tcp.test.svc.cluster.local".to_owned(),
             refresh_max: Duration::from_secs(30),
             failure_limit,
             retry_timeout: Duration::from_secs(300),
             connect_timeout: Duration::from_secs(2),
-            deadline: Duration::from_secs(10),
+            idle_read_timeout: Duration::from_secs(10),
         },
         resolver,
         Arc::new(SystemClock),
     )
     .unwrap();
-    agent.refresh_once().await.unwrap();
+    router.refresh_once().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = agent.router();
+    let app = router.router();
     let task = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, app).await.unwrap();
     });
-    AgentHarness {
+    RouterHarness {
         base: format!("http://{address}"),
-        agent,
+        router,
         _task: task,
     }
 }
 
-async fn member_status(client: &reqwest::Client, harness: &AgentHarness) -> serde_json::Value {
+async fn member_status(client: &reqwest::Client, harness: &RouterHarness) -> serde_json::Value {
     client
         .get(format!("{}/status", harness.base))
         .send()
@@ -197,7 +197,7 @@ async fn same_key_reaches_the_same_backend_for_get_head_and_put() {
     ];
     let resolver = Arc::new(TestResolver::default());
     resolver.set(all_members(&backends));
-    let harness = spawn_agent(Arc::clone(&resolver)).await;
+    let harness = spawn_router(Arc::clone(&resolver)).await;
     let client = client();
 
     let body = b"one build output".to_vec();
@@ -249,7 +249,7 @@ async fn dead_backend_fails_open_is_ejected_and_the_ring_rebuilds() {
     ];
     let resolver = Arc::new(TestResolver::default());
     resolver.set(all_members(&backends));
-    let harness = spawn_agent(Arc::clone(&resolver)).await;
+    let harness = spawn_router(Arc::clone(&resolver)).await;
     let client = client();
 
     // Spread keys through the agent until every backend owns at least one, so a
@@ -328,9 +328,9 @@ async fn dead_backend_fails_open_is_ejected_and_the_ring_rebuilds() {
     // is a fresh transport failure on a write.
     let alive: Vec<&Backend> = vec![&backends[1], &backends[2]];
     resolver.set(members(&[(1, &backends[1]), (2, &backends[2])]));
-    harness.agent.refresh_once().await.unwrap();
+    harness.router.refresh_once().await.unwrap();
     resolver.set(all_members(&backends));
-    harness.agent.refresh_once().await.unwrap();
+    harness.router.refresh_once().await.unwrap();
     let bypass = client
         .put(format!("{}/build-cache/http/{victim_key}", harness.base))
         .body("never stored")
@@ -380,7 +380,7 @@ async fn reference_binds_even_when_its_artifact_lives_on_another_shard() {
     let membership = all_members(&backends);
     let resolver = Arc::new(TestResolver::default());
     resolver.set(membership.clone());
-    let harness = spawn_agent(Arc::clone(&resolver)).await;
+    let harness = spawn_router(Arc::clone(&resolver)).await;
     let client = client();
 
     let body = b"cross-shard referenced".to_vec();
@@ -441,7 +441,7 @@ async fn reference_binds_even_when_its_artifact_lives_on_another_shard() {
 #[tokio::test]
 async fn empty_ring_fails_open_for_build_cache_and_unavailable_for_the_rest() {
     let resolver = Arc::new(TestResolver::default());
-    let harness = spawn_agent(Arc::clone(&resolver)).await;
+    let harness = spawn_router(Arc::clone(&resolver)).await;
     let client = client();
 
     let ready = client
@@ -472,6 +472,22 @@ async fn empty_ring_fails_open_for_build_cache_and_unavailable_for_the_rest() {
         .await
         .unwrap();
     assert_eq!(artifact.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let bazel_cas_put = client
+        .put(format!("{}/build-cache/bazel/cas/{digest}", harness.base))
+        .body("anything")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bazel_cas_put.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let bazel_cas_get = client
+        .get(format!("{}/build-cache/bazel/cas/{digest}", harness.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bazel_cas_get.status(), reqwest::StatusCode::NOT_FOUND);
     let reference = client
         .get(format!("{}/references/latest", harness.base))
         .send()
@@ -492,7 +508,7 @@ async fn empty_ring_fails_open_for_build_cache_and_unavailable_for_the_rest() {
 }
 
 #[tokio::test]
-async fn agents_with_divergent_membership_views_both_serve_safely() {
+async fn routers_with_divergent_membership_views_both_serve_safely() {
     let backends = [
         Backend::spawn().await,
         Backend::spawn().await,
@@ -502,24 +518,24 @@ async fn agents_with_divergent_membership_views_both_serve_safely() {
     full.set(all_members(&backends));
     let stale = Arc::new(TestResolver::default());
     stale.set(members(&[(0, &backends[0]), (1, &backends[1])]));
-    let agent_full = spawn_agent(full).await;
-    let agent_stale = spawn_agent(stale).await;
+    let router_full = spawn_router(full).await;
+    let router_stale = spawn_router(stale).await;
     let client = client();
 
-    // Writes through the converged agent, reads through the stale one: a key may
+    // Writes through the converged router, reads through the stale one: a key may
     // land on a shard the stale view does not own, so the only acceptable
     // outcomes are a hit or a clean miss — never an error.
     for sample in 0..24 {
         let key = format!("divergent-{sample}");
         let put = client
-            .put(format!("{}/build-cache/http/{key}", agent_full.base))
+            .put(format!("{}/build-cache/http/{key}", router_full.base))
             .body(format!("payload-{sample}"))
             .send()
             .await
             .unwrap();
         assert_eq!(put.status(), reqwest::StatusCode::OK);
         let read = client
-            .get(format!("{}/build-cache/http/{key}", agent_stale.base))
+            .get(format!("{}/build-cache/http/{key}", router_stale.base))
             .send()
             .await
             .unwrap();
@@ -531,10 +547,10 @@ async fn agents_with_divergent_membership_views_both_serve_safely() {
         );
     }
 
-    // Each agent is internally consistent: its own writes are its own hits.
+    // Each router is internally consistent: its own writes are its own hits.
     for (harness, key) in [
-        (&agent_full, "own-write-full"),
-        (&agent_stale, "own-write-stale"),
+        (&router_full, "own-write-full"),
+        (&router_stale, "own-write-stale"),
     ] {
         let put = client
             .put(format!("{}/build-cache/http/{key}", harness.base))
@@ -564,7 +580,7 @@ async fn successful_headers_reset_forward_failure_streak_before_body_consumption
     let member_id = "flywheel-0.shards.test.svc".to_owned();
     let resolver = Arc::new(TestResolver::default());
     resolver.set(vec![(member_id.clone(), dead_address)]);
-    let harness = spawn_agent_with_failure_limit(Arc::clone(&resolver), 2).await;
+    let harness = spawn_router_with_failure_limit(Arc::clone(&resolver), 2).await;
     let client = client();
     let digest = digest_of(b"health probe object");
     let url = format!("{}/artifacts/sha256/{digest}", harness.base);
@@ -590,7 +606,7 @@ async fn successful_headers_reset_forward_failure_streak_before_body_consumption
         axum::serve(listener, backend).await.unwrap();
     });
     resolver.set(vec![(member_id.clone(), live_address)]);
-    harness.agent.refresh_once().await.unwrap();
+    harness.router.refresh_once().await.unwrap();
 
     let successful = client.get(&url).send().await.unwrap();
     assert_eq!(successful.status(), reqwest::StatusCode::OK);
@@ -600,7 +616,7 @@ async fn successful_headers_reset_forward_failure_streak_before_body_consumption
     // Keep `successful` unconsumed while the next send proves the streak was reset at
     // headers rather than at clean body EOF.
     resolver.set(vec![(member_id, dead_address)]);
-    harness.agent.refresh_once().await.unwrap();
+    harness.router.refresh_once().await.unwrap();
     let second_failure = client.get(&url).send().await.unwrap();
     assert_eq!(second_failure.status(), reqwest::StatusCode::BAD_GATEWAY);
     let status = member_status(&client, &harness).await;
@@ -646,7 +662,7 @@ async fn truncated_backend_body_propagates_without_false_ejection() {
 
     let resolver = Arc::new(TestResolver::default());
     resolver.set(vec![("flywheel-0.shards.test.svc".to_owned(), address)]);
-    let harness = spawn_agent(Arc::clone(&resolver)).await;
+    let harness = spawn_router(Arc::clone(&resolver)).await;
     let client = client();
 
     let digest = digest_of(b"anything");

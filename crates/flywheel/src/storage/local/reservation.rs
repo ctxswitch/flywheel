@@ -82,7 +82,7 @@ impl Reservation {
     }
 
     pub(super) fn reserve(&mut self, bytes: u64) -> bool {
-        if bytes == 0 || self.reserver.try_reserve(bytes) {
+        if self.reserver.try_reserve(bytes) {
             self.outstanding = self.outstanding.saturating_add(bytes);
             true
         } else {

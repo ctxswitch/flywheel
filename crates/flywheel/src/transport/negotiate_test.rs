@@ -1,9 +1,27 @@
-use super::artifacts::accepts_zstd;
-use crate::transport::joined_header;
+use super::{
+    joined_header,
+    negotiate::{
+        PythonRepresentation, accepts_zstd, negotiate_npm, negotiate_python, parse_qvalue,
+    },
+};
 use axum::http::{HeaderMap, HeaderValue, header};
 
 #[test]
-fn accepts_zstd_handles_case_q_values_and_multiple_headers() {
+fn parse_qvalue_rejects_non_finite_signed_and_out_of_range_values() {
+    assert_eq!(parse_qvalue("0"), Some(0.0));
+    assert_eq!(parse_qvalue("0.5"), Some(0.5));
+    assert_eq!(parse_qvalue("1.0"), Some(1.0));
+    assert_eq!(parse_qvalue("NaN"), None);
+    assert_eq!(parse_qvalue("inf"), None);
+    assert_eq!(parse_qvalue("-0.5"), None);
+    assert_eq!(parse_qvalue("+0.5"), None);
+    assert_eq!(parse_qvalue("1.5"), None);
+    assert_eq!(parse_qvalue(""), None);
+    assert_eq!(parse_qvalue("abc"), None);
+}
+
+#[test]
+fn accepts_zstd_handles_case_q_values_invalid_q_and_multiple_headers() {
     let mut headers = HeaderMap::new();
     assert!(!accepts_zstd(&headers));
 
@@ -27,6 +45,18 @@ fn accepts_zstd_handles_case_q_values_and_multiple_headers() {
 
     headers.insert(
         header::ACCEPT_ENCODING,
+        HeaderValue::from_static("zstd;q=NaN"),
+    );
+    assert!(!accepts_zstd(&headers));
+
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("zstd;q=inf"),
+    );
+    assert!(!accepts_zstd(&headers));
+
+    headers.insert(
+        header::ACCEPT_ENCODING,
         HeaderValue::from_static("gzip, zstd;q=0.5"),
     );
     assert!(accepts_zstd(&headers));
@@ -35,6 +65,21 @@ fn accepts_zstd_handles_case_q_values_and_multiple_headers() {
     multi.append(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     multi.append(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
     assert!(accepts_zstd(&multi));
+}
+
+#[test]
+fn negotiate_rejects_malformed_qvalues_instead_of_promoting_them() {
+    assert_eq!(
+        negotiate_python(Some("application/vnd.pypi.simple.v1+json;q=NaN")),
+        None
+    );
+    assert_eq!(
+        negotiate_python(Some(
+            "application/vnd.pypi.simple.v1+json;q=inf, text/html;q=0.5"
+        )),
+        Some(PythonRepresentation::Html)
+    );
+    assert_eq!(negotiate_npm(Some("application/json;q=NaN")), None);
 }
 
 #[test]

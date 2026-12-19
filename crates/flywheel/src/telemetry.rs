@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Telemetry-only header naming why a request was sent. The shard and routing agent
+/// Telemetry-only header naming why a request was sent. The shard and router
 /// count speculative prefetch traffic separately from foreground traffic; the header
 /// never changes routing, admission, or the response.
 ///
@@ -293,7 +293,7 @@ impl PrefetchOutcome {
     }
 }
 
-/// How a prefetch body is counted. The shard and the routing agent keep separate
+/// How a prefetch body is counted. The shard and the router keep separate
 /// registries, so an observation records against whichever handle started it.
 pub(crate) trait PrefetchRecorder {
     /// Counts a started prefetch and returns the resulting in-flight count.
@@ -332,7 +332,7 @@ impl PrefetchRecorder for Metrics {
 pub(crate) struct PrefetchObservation<R: PrefetchRecorder> {
     recorder: Arc<R>,
     started: Instant,
-    /// The matched route, where the caller has one; the agent forwards by ring
+    /// The matched route, where the caller has one; the router forwards by ring
     /// position and never matches a route.
     route: Option<String>,
     session: Option<String>,

@@ -93,9 +93,11 @@ impl UpstreamClient {
     pub(super) fn new(config: &Config) -> anyhow::Result<Self> {
         // Redirects are never followed by the client itself: every hop must pass the
         // same origin validation as the initial URL, so `send_validated` follows them
-        // manually.
+        // manually. Connect and read timeouts bound stalls rather than total transfer
+        // time so large packages can stream for as long as they make progress.
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.upstream_timeout_seconds))
+            .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_seconds))
+            .read_timeout(Duration::from_secs(config.upstream_read_timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("flywheel/", env!("CARGO_PKG_VERSION")))
             .build()?;
@@ -126,10 +128,15 @@ impl UpstreamClient {
         &self.upstreams.for_protocol(protocol).policy.fingerprint
     }
 
-    /// Refuses any URL whose origin is not allowlisted for the protocol. Non-http(s)
-    /// schemes produce opaque origins that can never match an allowlisted tuple, so
-    /// they are rejected by the same check.
-    fn check_origin(&self, protocol: Protocol, url: &Url) -> Result<(), ProxyError> {
+    /// Refuses any URL that uses a non-http(s) scheme, embeds credentials, or
+    /// targets an origin outside the protocol's allowlist.
+    fn check_target(&self, protocol: Protocol, url: &Url) -> Result<(), ProxyError> {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(ProxyError::InvalidEncodedUrl);
+        }
         if self.allowed_origins(protocol).contains(&url.origin()) {
             Ok(())
         } else {
@@ -139,10 +146,14 @@ impl UpstreamClient {
 
     pub(super) fn resolve(&self, protocol: Protocol, path: &str) -> Result<Url, ProxyError> {
         let base = &self.upstreams.for_protocol(protocol).base;
-        // `join` replaces the base entirely when the path is itself an absolute URL,
-        // so the joined result must pass the same origin check as any other target.
+        // `join` replaces the base entirely when the path is itself an absolute URL
+        // and normalizes `..` segments, so enforce both target validation and base
+        // path-prefix containment on shared-origin registries.
         let url = base.join(path).map_err(ProxyError::Url)?;
-        self.check_origin(protocol, &url)?;
+        self.check_target(protocol, &url)?;
+        if !within_base_path(base, &url) {
+            return Err(ProxyError::DisallowedOrigin);
+        }
         Ok(url)
     }
 
@@ -160,24 +171,18 @@ impl UpstreamClient {
             .map_err(|_| ProxyError::InvalidEncodedUrl)?;
         let value = std::str::from_utf8(&bytes).map_err(|_| ProxyError::InvalidEncodedUrl)?;
         let mut url = Url::parse(value).map_err(ProxyError::Url)?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(ProxyError::InvalidEncodedUrl);
-        }
         if !suffix.is_empty() {
             let path = format!("{}{suffix}", url.path());
             url.set_path(&path);
         }
-        self.check_origin(protocol, &url)?;
+        self.check_target(protocol, &url)?;
         Ok(url)
     }
 
     /// Sends the request, following at most [`REDIRECT_HOP_LIMIT`] redirects manually
-    /// so every hop passes [`Self::check_origin`]. Each hop gets its own 3-attempt
-    /// retry budget for 5xx / connect / timeout failures, and carries the conditional
-    /// validators so a revalidation can complete at any hop.
+    /// so every hop passes [`Self::check_target`]. Each hop gets its own 3-attempt
+    /// retry budget with jittered backoff for 5xx / connect / timeout failures, and
+    /// carries the conditional validators so a revalidation can complete at any hop.
     pub(super) async fn send_validated(
         &self,
         protocol: Protocol,
@@ -190,6 +195,9 @@ impl UpstreamClient {
         for _ in 0..=REDIRECT_HOP_LIMIT {
             let mut response = None;
             for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                }
                 let mut request = self.client.get(target.clone());
                 if let Some(accept) = accept {
                     request = request.header(header::ACCEPT, accept);
@@ -230,13 +238,36 @@ impl UpstreamClient {
                     ProxyError::Unavailable("redirect without a Location header".to_owned())
                 })?;
             let next = target.join(location).map_err(ProxyError::Url)?;
-            self.check_origin(protocol, &next)?;
+            self.check_target(protocol, &next)?;
             target = next;
         }
         Err(ProxyError::Unavailable(
             "upstream redirect limit exceeded".to_owned(),
         ))
     }
+}
+
+/// Ensures a resolved path cannot escape a non-root configured upstream prefix
+/// (e.g., `/simple/` or `/repository/pypi/`) via `..` segments or absolute paths.
+fn within_base_path(base: &Url, resolved: &Url) -> bool {
+    if resolved.origin() != base.origin() {
+        return false;
+    }
+    let base_trimmed = base.path().trim_end_matches('/');
+    if base_trimmed.is_empty() {
+        return true;
+    }
+    let path = resolved.path();
+    path == base_trimmed
+        || path
+            .strip_prefix(base_trimmed)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    let base_ms = 50_u64.saturating_mul(1_u64 << attempt.min(4));
+    let jitter = rand::Rng::random_range(&mut rand::rng(), 0.75..1.25);
+    Duration::from_millis(base_ms).mul_f64(jitter)
 }
 
 /// The 3xx statuses that carry a `Location` to follow. Deliberately not

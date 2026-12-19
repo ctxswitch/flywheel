@@ -21,7 +21,9 @@ pub(crate) const DEFAULT_CARGO_INDEX_UPSTREAM: &str = "https://index.crates.io/"
 pub(crate) const DEFAULT_CARGO_CRATE_UPSTREAM: &str = "https://static.crates.io/crates/";
 pub(crate) const DEFAULT_PROXY_REVALIDATION_SECONDS: u64 = 300;
 pub(crate) const DEFAULT_PROXY_CONCURRENCY: usize = 64;
-pub(crate) const DEFAULT_UPSTREAM_TIMEOUT_SECONDS: u64 = 30;
+pub(crate) const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECONDS: u64 = 10;
+pub(crate) const DEFAULT_UPSTREAM_READ_TIMEOUT_SECONDS: u64 = 30;
+pub(crate) const DEFAULT_MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -35,7 +37,13 @@ pub struct Config {
     pub cargo_crate_upstream: String,
     pub proxy_revalidation_seconds: u64,
     pub proxy_concurrency: usize,
-    pub upstream_timeout_seconds: u64,
+    pub upstream_connect_timeout_seconds: u64,
+    pub upstream_read_timeout_seconds: u64,
+    pub max_metadata_bytes: u64,
+    /// Optional external base URL (e.g. `https://cache.example.com`) used when
+    /// emitting absolute download URLs in Cargo `config.json` and npm metadata.
+    /// When unset, derived from the incoming request's `Host` and `X-Forwarded-Proto`.
+    pub public_url: Option<String>,
     /// Extra origins (scheme://host[:port]) every package protocol may fetch from,
     /// beyond each protocol's configured upstream origin and its known public
     /// download origins.
@@ -64,7 +72,10 @@ impl Config {
             cargo_crate_upstream: DEFAULT_CARGO_CRATE_UPSTREAM.to_owned(),
             proxy_revalidation_seconds: DEFAULT_PROXY_REVALIDATION_SECONDS,
             proxy_concurrency: DEFAULT_PROXY_CONCURRENCY,
-            upstream_timeout_seconds: DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+            upstream_connect_timeout_seconds: DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+            upstream_read_timeout_seconds: DEFAULT_UPSTREAM_READ_TIMEOUT_SECONDS,
+            max_metadata_bytes: DEFAULT_MAX_METADATA_BYTES,
+            public_url: None,
             proxy_allowed_origins: Vec::new(),
             foreground_concurrency: DEFAULT_FOREGROUND_CONCURRENCY,
             reservation_extent_bytes: DEFAULT_RESERVATION_EXTENT_BYTES,
@@ -89,9 +100,31 @@ impl Config {
             "proxy concurrency must be positive"
         );
         anyhow::ensure!(
-            self.upstream_timeout_seconds > 0,
-            "upstream timeout must be positive"
+            self.upstream_connect_timeout_seconds > 0,
+            "upstream connect timeout must be positive"
         );
+        anyhow::ensure!(
+            self.upstream_read_timeout_seconds > 0,
+            "upstream read timeout must be positive"
+        );
+        anyhow::ensure!(
+            self.max_metadata_bytes > 0,
+            "max metadata bytes must be positive"
+        );
+        if let Some(public_url) = &self.public_url {
+            let parsed = url::Url::parse(public_url).map_err(|error| {
+                anyhow::anyhow!("public URL {public_url:?} is invalid: {error}")
+            })?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https")
+                    && parsed.has_host()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none(),
+                "public URL {public_url:?} must be an http(s) URL with a host and no credentials, query, or fragment"
+            );
+        }
         anyhow::ensure!(
             self.foreground_concurrency > 0,
             "foreground concurrency must be positive"

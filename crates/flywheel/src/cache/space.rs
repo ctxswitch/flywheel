@@ -92,6 +92,7 @@ pub struct SpaceLedger {
 impl SpaceLedger {
     /// Starts degraded with no observation, then takes the first one through `refresh`
     /// so a ledger whose very first `statvfs` fails stays degraded and admits nothing.
+    #[cfg(test)]
     pub fn new(source: Arc<dyn FreeSpace>, policy: SpacePolicy) -> Self {
         let ledger = Self {
             source,
@@ -107,6 +108,32 @@ impl SpaceLedger {
         };
         ledger.refresh();
         ledger
+    }
+
+    /// Async constructor that takes its initial filesystem observation on Tokio's
+    /// blocking pool so `statvfs` never stalls async worker threads.
+    pub async fn open(source: Arc<dyn FreeSpace>, policy: SpacePolicy) -> Arc<Self> {
+        let ledger = Arc::new(Self {
+            source,
+            policy,
+            refresh_lock: Mutex::new(()),
+            state: Mutex::new(State {
+                free_observed: 0,
+                reserved: 0,
+                committed_since: 0,
+                degraded: true,
+                reclaiming: false,
+            }),
+        });
+        ledger.refresh_async().await;
+        ledger
+    }
+
+    /// Re-observes filesystem free space on Tokio's blocking pool so a slow or
+    /// stalled `statvfs` never blocks async worker threads.
+    pub async fn refresh_async(self: &Arc<Self>) {
+        let ledger = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || ledger.refresh()).await;
     }
 
     /// Re-observes filesystem free space and subtracts the `committed_since` bytes
@@ -147,9 +174,13 @@ impl SpaceLedger {
         state.free_observed.saturating_sub(spoken_for)
     }
 
-    /// The current maintenance mode using low/high watermark hysteresis.
+    /// The current maintenance mode using low/high watermark hysteresis. Never enters
+    /// `Reclaiming` while `degraded` (unknown free space must not wipe out the cache).
     pub fn mode(&self) -> Mode {
         let mut state = self.state.lock().expect("space ledger poisoned");
+        if state.degraded {
+            return Mode::Normal;
+        }
         let available = self.available_locked(&state);
         if state.reclaiming {
             if available >= self.policy.high_watermark {

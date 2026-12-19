@@ -52,7 +52,12 @@ shards:
     cargoCrateUpstream: https://static.crates.io/crates/
     proxyRevalidationSeconds: "300"
     proxyConcurrency: "64"
-    upstreamTimeoutSeconds: "30"
+    upstreamConnectTimeoutSeconds: "10"
+    upstreamReadTimeoutSeconds: "30"
+    maxMetadataBytes: "67108864"
+    # Optional external base URL (e.g. https://cache.example.com) used when
+    # emitting absolute download URLs in Cargo config.json and npm metadata.
+    publicUrl: ""
     proxyAllowedOrigins: []
 
   service:
@@ -159,9 +164,9 @@ shards:
     minAvailable: null
     maxUnavailable: 1
 
-agent:
+router:
   # Disable this Deployment in sidecar-only installations. The headless shard
-  # Service remains available for pod-local agents.
+  # Service remains available for pod-local routers.
   enabled: true
   replicas: 2
   port: 9080
@@ -169,7 +174,7 @@ agent:
   failureLimit: "1"
   retryTimeout: "30"
   connectTimeout: "5"
-  deadline: "60"
+  idleReadTimeout: "60"
   logFilter: info
 
   minReadySeconds: 5
@@ -256,7 +261,7 @@ agent:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
-# Client-facing Service for the shared agent Deployment. It never selects shard
+# Client-facing Service for the shared router Deployment. It never selects shard
 # Pods, because direct shard access bypasses consistent placement.
 service:
   enabled: true
@@ -290,11 +295,12 @@ ingress:
 networkPolicy:
   enabled: false
   # Additional sources allowed to call shards directly. Use this for pod-local
-  # agents, which are not selected by the chart's agent labels.
+  # routers and Prometheus scrapers (when monitoring.serviceMonitor.enabled is
+  # true), which are not selected by the chart's router labels.
   shards:
     additionalIngress: []
-  # Empty means all sources may call the shared agent Service.
-  agent:
+  # Empty means all sources may call the shared router Service.
+  router:
     ingress: []
 
 monitoring:

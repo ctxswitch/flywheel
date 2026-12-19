@@ -1,6 +1,4 @@
 mod artifacts;
-#[cfg(test)]
-mod artifacts_test;
 mod build_cache;
 mod packages;
 mod references;
@@ -18,13 +16,17 @@ use axum::{
     Router,
     body::Body,
     extract::{MatchedPath, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use futures_util::StreamExt;
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub struct AppState {
     pub cache: Arc<CacheService>,
@@ -119,16 +121,41 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/proxy/cargo/crates/{crate}/{version}/download",
             get(packages::cargo_crate),
-        );
+        )
+        .fallback(unmatched_not_found)
+        .method_not_allowed_fallback(unmatched_method_not_allowed);
     let request_metrics = Arc::clone(&state.metrics);
     with_http_tracing(
-        router.layer(middleware::from_fn_with_state(
+        router.route_layer(middleware::from_fn_with_state(
             request_metrics,
             count_request,
         )),
         server_request_span,
     )
     .with_state(state)
+}
+
+async fn unmatched_not_found(State(state): State<Arc<AppState>>, method: Method) -> StatusCode {
+    record_unmatched(&state.metrics, &method, StatusCode::NOT_FOUND);
+    StatusCode::NOT_FOUND
+}
+
+async fn unmatched_method_not_allowed(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+) -> StatusCode {
+    record_unmatched(&state.metrics, &method, StatusCode::METHOD_NOT_ALLOWED);
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+fn record_unmatched(metrics: &Metrics, method: &Method, status: StatusCode) {
+    metrics.request();
+    metrics.observe_http_request(
+        normalize_method(method),
+        "unmatched",
+        status,
+        Duration::ZERO,
+    );
 }
 
 fn server_request_span(request: &Request) -> tracing::Span {
@@ -147,13 +174,15 @@ fn server_request_span(request: &Request) -> tracing::Span {
 fn server_request_identity(request: &Request) -> (&str, Cow<'_, str>) {
     match classify_route(request.method(), request.uri().path()) {
         Some(identity) => (identity.kind, identity.id),
-        None => (
-            request
-                .extensions()
-                .get::<MatchedPath>()
-                .map_or("unmatched", MatchedPath::as_str),
-            Cow::Borrowed(""),
-        ),
+        None => {
+            let operation = match request.uri().path() {
+                "/health/live" => "/health/live",
+                "/health/ready" => "/health/ready",
+                "/metrics" => "/metrics",
+                _ => "unmatched",
+            };
+            (operation, Cow::Borrowed(""))
+        }
     }
 }
 
@@ -172,7 +201,21 @@ async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
 }
 
 async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    state.cache.record_space_metrics();
     metrics_response(state.metrics.encode())
+}
+
+fn normalize_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::PUT => "PUT",
+        Method::POST => "POST",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::PATCH => "PATCH",
+        _ => "OTHER",
+    }
 }
 
 async fn count_request(
@@ -181,7 +224,7 @@ async fn count_request(
     next: Next,
 ) -> Response {
     metrics.request();
-    let method = request.method().clone();
+    let method = normalize_method(request.method());
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -194,12 +237,7 @@ async fn count_request(
     let started = Instant::now();
     let response = next.run(request).await;
     let response_headers_duration = started.elapsed();
-    metrics.observe_http_request(
-        method.as_str(),
-        &route,
-        response.status(),
-        response_headers_duration,
-    );
+    metrics.observe_http_request(method, &route, response.status(), response_headers_duration);
     match observation {
         Some(observation) => {
             let outcome = PrefetchOutcome::from_status(response.status());

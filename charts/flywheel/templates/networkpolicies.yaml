@@ -17,22 +17,22 @@ spec:
     - Ingress
   ingress:
     - from:
-        {{- if .Values.agent.enabled }}
+        {{- if .Values.router.enabled }}
         - podSelector:
             matchLabels:
-              {{- include "flywheel.agentSelector" . | nindent 14 }}
+              {{- include "flywheel.routerSelector" . | nindent 14 }}
         {{- end }}
         {{- with .Values.networkPolicy.shards.additionalIngress }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-{{- if .Values.agent.enabled }}
+{{- if .Values.router.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "flywheel.agentName" . }}
+  name: {{ include "flywheel.routerName" . }}
   labels:
-    {{- include "flywheel.agentLabels" . | nindent 4 }}
+    {{- include "flywheel.routerLabels" . | nindent 4 }}
   {{- with .Values.commonAnnotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -40,13 +40,13 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      {{- include "flywheel.agentSelector" . | nindent 6 }}
+      {{- include "flywheel.routerSelector" . | nindent 6 }}
   policyTypes:
     - Ingress
   ingress:
-    {{- if .Values.networkPolicy.agent.ingress }}
+    {{- if .Values.networkPolicy.router.ingress }}
     - from:
-        {{- toYaml .Values.networkPolicy.agent.ingress | nindent 8 }}
+        {{- toYaml .Values.networkPolicy.router.ingress | nindent 8 }}
     {{- else }}
     - {}
     {{- end }}

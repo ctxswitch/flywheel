@@ -1,4 +1,3 @@
-mod negotiate;
 mod rewrite;
 mod upstream;
 
@@ -14,13 +13,15 @@ use crate::{
     config::Config,
     reference::ReferenceKey,
     storage::metadata::ReferenceRecord,
-    transport::{content_length, header_string},
+    transport::{
+        content_length, header_string,
+        negotiate::{PythonRepresentation, negotiate_npm, negotiate_python},
+    },
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, stream};
-use http::{StatusCode, header};
-use negotiate::{PythonRepresentation, negotiate_npm, negotiate_python};
+use http::{HeaderMap, StatusCode, header};
 use rewrite::{rewrite_npm, rewrite_python_html, rewrite_python_json};
 use sha2::{Digest as _, Sha256};
 use std::{convert::Infallible, hash::Hash, pin::Pin, sync::Arc};
@@ -117,11 +118,17 @@ pub enum ProxyOutcome {
     },
 }
 
+/// Cap on buffered upstream non-2xx error bodies so an abusive or broken
+/// upstream error response cannot exhaust shard memory.
+const MAX_UPSTREAM_ERROR_BYTES: u64 = 64 * 1024;
+
 pub struct ProxyService {
     cache: Arc<CacheService>,
     clock: Arc<dyn Clock>,
     upstream: UpstreamClient,
     ttl: u64,
+    max_metadata_bytes: u64,
+    public_url: Option<String>,
     concurrency: Arc<Semaphore>,
     requests: SingleFlight<ReferenceKey>,
 }
@@ -141,14 +148,63 @@ impl ProxyService {
         config: &Config,
     ) -> anyhow::Result<Self> {
         let upstream = UpstreamClient::new(config)?;
+        let public_url = config
+            .public_url
+            .as_deref()
+            .map(|value| value.trim_end_matches('/').to_owned());
         Ok(Self {
             cache,
             clock,
             upstream,
             ttl: config.proxy_revalidation_seconds,
+            max_metadata_bytes: config.max_metadata_bytes,
+            public_url,
             concurrency: Arc::new(Semaphore::new(config.proxy_concurrency)),
             requests: SingleFlight::new(),
         })
+    }
+
+    /// Resolves the external base URL (without trailing slash) for emitting
+    /// absolute download URLs (Cargo `config.json` `"dl"`, npm `dist.tarball`).
+    /// Prefers configured `--public-url` / `FLYWHEEL_PUBLIC_URL`, falling back
+    /// to the incoming request's `Host` and `X-Forwarded-Proto` headers.
+    pub fn resolve_public_base(&self, headers: &HeaderMap) -> Option<String> {
+        if let Some(configured) = &self.public_url {
+            return Some(configured.clone());
+        }
+        let host = headers.get(header::HOST)?.to_str().ok()?.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let scheme = headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|scheme| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            })
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "http".to_owned());
+        let candidate = format!("{scheme}://{host}");
+        let parsed = Url::parse(&candidate).ok()?;
+        if !parsed.has_host()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
+        Some(candidate)
+    }
+
+    /// Configured public base prefix (or empty string when unset), used for
+    /// Python Simple API links which may be root-relative unless mounted under
+    /// an explicit `--public-url`.
+    pub fn configured_public_prefix(&self) -> &str {
+        self.public_url.as_deref().unwrap_or("")
     }
 
     pub async fn fetch(
@@ -156,9 +212,10 @@ impl ProxyService {
         protocol: Protocol,
         path: &str,
         transform: Transform,
+        public_base: Option<&str>,
     ) -> Result<ProxyOutcome, ProxyError> {
         let url = self.upstream.resolve(protocol, path)?;
-        self.fetch_url(protocol, url, transform).await
+        self.fetch_url(protocol, url, transform, public_base).await
     }
 
     /// Fetches a base64url-encoded upstream URL, optionally with `suffix` appended to
@@ -170,7 +227,7 @@ impl ProxyService {
         suffix: &str,
     ) -> Result<ProxyOutcome, ProxyError> {
         let url = self.upstream.decode_url(protocol, encoded, suffix)?;
-        self.fetch_url(protocol, url, Transform::None).await
+        self.fetch_url(protocol, url, Transform::None, None).await
     }
 
     async fn fetch_url(
@@ -178,14 +235,18 @@ impl ProxyService {
         protocol: Protocol,
         url: Url,
         transform: Transform,
+        public_base: Option<&str>,
     ) -> Result<ProxyOutcome, ProxyError> {
         let policy_fingerprint = (!matches!(transform, Transform::None))
             .then(|| self.upstream.policy_fingerprint(protocol));
+        let public_prefix = public_base.unwrap_or_else(|| self.configured_public_prefix());
+        let key_public_prefix = (!matches!(transform, Transform::None)).then_some(public_prefix);
         let reference = proxy_reference(
             protocol,
             &url,
             transform.cache_variant(),
             policy_fingerprint,
+            key_public_prefix,
         );
         let cached = self.cache.resolve_reference(&reference).await?;
         if let Some(outcome) = self.fresh_outcome(cached.as_ref()).await? {
@@ -205,27 +266,48 @@ impl ProxyService {
             .try_acquire_owned()
             .map_err(|_| ProxyError::Busy)?;
 
-        let response = self
+        // Only send conditional revalidation headers when the referenced artifact
+        // body is actually still on disk; otherwise an evicted body would trigger
+        // `304 Not Modified` with nothing to serve.
+        let validators = match current.as_ref() {
+            Some(record) if self.cache.has_artifact(record.artifact).await? => Some(record),
+            _ => None,
+        };
+        let mut response = self
             .upstream
             .send_validated(
                 protocol,
                 url.clone(),
-                current.as_ref(),
+                validators,
                 transform.upstream_accept(),
             )
             .await?;
         if response.status() == StatusCode::NOT_MODIFIED {
-            return self.revalidated(reference, current).await;
+            if let Some(outcome) = self.try_revalidated(&reference, validators).await? {
+                return Ok(outcome);
+            }
+            // The cached body was evicted concurrently while the 304 was in flight;
+            // fall back to one unconditional fetch instead of failing with 502.
+            response = self
+                .upstream
+                .send_validated(protocol, url.clone(), None, transform.upstream_accept())
+                .await?;
+            if response.status() == StatusCode::NOT_MODIFIED {
+                return Err(ProxyError::Unavailable(
+                    "upstream returned 304 to an unconditional request".to_owned(),
+                ));
+            }
         }
 
         let status = response.status();
+        let final_url = response.url().clone();
         let content_type = header_string(response.headers(), header::CONTENT_TYPE);
         let etag = header_string(response.headers(), header::ETAG);
         let last_modified = header_string(response.headers(), header::LAST_MODIFIED);
         if !status.is_success() {
             return Ok(ProxyOutcome::Upstream {
                 status,
-                body: response.bytes().await?,
+                body: read_bounded_lossy(response, MAX_UPSTREAM_ERROR_BYTES).await?,
                 content_type,
             });
         }
@@ -290,8 +372,9 @@ impl ProxyService {
             // rewritten form, so subsequent cache hits stream straight from disk
             // without re-parsing HTML or JSON.
             Transform::Metadata(metadata) => {
-                let raw = response.bytes().await?;
-                let rewritten = self.rewrite_metadata(&url, &metadata, &raw)?;
+                let raw = read_bounded(response, self.max_metadata_bytes).await?;
+                let rewritten =
+                    self.rewrite_metadata(&final_url, &metadata, &raw, public_prefix)?;
                 self.serve_metadata(MetadataPublication {
                     reference,
                     content_type,
@@ -322,35 +405,30 @@ impl ProxyService {
             .map(ProxyOutcome::Artifact))
     }
 
-    /// Completes a revalidation: rebinds the reference so its TTL restarts, then serves
-    /// the cached body. A 304 with nothing cached, or whose body has since been
-    /// reclaimed, leaves nothing to answer with.
-    async fn revalidated(
+    /// Completes a revalidation only if the cached body is still present on disk:
+    /// locates the artifact *before* refreshing the reference TTL so a dangling
+    /// binding is never refreshed into a permanent 502 loop.
+    async fn try_revalidated(
         &self,
-        reference: ReferenceKey,
-        current: Option<ReferenceRecord>,
-    ) -> Result<ProxyOutcome, ProxyError> {
-        let record = current.ok_or_else(|| {
-            ProxyError::Unavailable("upstream returned 304 without a cached value".to_owned())
-        })?;
+        reference: &ReferenceKey,
+        current: Option<&ReferenceRecord>,
+    ) -> Result<Option<ProxyOutcome>, ProxyError> {
+        let Some(record) = current else {
+            return Ok(None);
+        };
+        let Some(located) = self.cache.locate(record.artifact).await? else {
+            return Ok(None);
+        };
         self.cache
             .bind_reference_with_validators(
-                reference,
+                reference.clone(),
                 record.artifact,
-                record.etag,
-                record.last_modified,
+                record.etag.clone(),
+                record.last_modified.clone(),
                 Durability::BestEffort,
             )
             .await?;
-        self.cache
-            .locate(record.artifact)
-            .await?
-            .map(ProxyOutcome::Artifact)
-            .ok_or_else(|| {
-                ProxyError::Unavailable(
-                    "upstream returned 304 for a missing cached body".to_owned(),
-                )
-            })
+        Ok(Some(ProxyOutcome::Artifact(located)))
     }
 
     fn rewrite_metadata(
@@ -358,6 +436,7 @@ impl ProxyService {
         upstream: &Url,
         transform: &MetadataTransform,
         bytes: &[u8],
+        public_prefix: &str,
     ) -> Result<Bytes, ProxyError> {
         match transform {
             MetadataTransform::PythonHtml { is_project_page } => rewrite_python_html(
@@ -365,17 +444,20 @@ impl ProxyService {
                 *is_project_page,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Python),
+                public_prefix,
             ),
             MetadataTransform::PythonJson { is_project_page } => rewrite_python_json(
                 upstream,
                 *is_project_page,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Python),
+                public_prefix,
             ),
             MetadataTransform::Npm { .. } => rewrite_npm(
                 upstream,
                 bytes,
                 self.upstream.allowed_origins(Protocol::Npm),
+                public_prefix,
             ),
         }
     }
@@ -421,11 +503,47 @@ impl ProxyService {
     }
 }
 
+async fn read_bounded(response: reqwest::Response, limit: u64) -> Result<Bytes, ProxyError> {
+    if content_length(response.headers()).is_some_and(|length| length > limit) {
+        return Err(ProxyError::ResponseTooLarge);
+    }
+    let mut buffer = BytesMut::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if (buffer.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(ProxyError::ResponseTooLarge);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer.freeze())
+}
+
+async fn read_bounded_lossy(response: reqwest::Response, limit: u64) -> Result<Bytes, ProxyError> {
+    let limit = limit as usize;
+    let mut buffer = BytesMut::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let remaining = limit.saturating_sub(buffer.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buffer.extend_from_slice(&chunk[..take]);
+        if buffer.len() >= limit {
+            break;
+        }
+    }
+    Ok(buffer.freeze())
+}
+
 fn proxy_reference(
     protocol: Protocol,
     url: &Url,
     variant: &str,
     policy_fingerprint: Option<&[u8; 32]>,
+    public_prefix: Option<&str>,
 ) -> ReferenceKey {
     let protocol = match protocol {
         Protocol::Go => "go",
@@ -441,6 +559,11 @@ fn proxy_reference(
     digest.update(variant.as_bytes());
     if let Some(fingerprint) = policy_fingerprint {
         digest.update(fingerprint);
+    }
+    if let Some(prefix) = public_prefix {
+        let bytes = prefix.as_bytes();
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
     }
     ReferenceKey::Proxy {
         protocol,
@@ -533,6 +656,8 @@ pub enum ProxyError {
     Unavailable(String),
     #[error("malformed upstream response: {0}")]
     Malformed(String),
+    #[error("upstream metadata response exceeds configured limit")]
+    ResponseTooLarge,
     #[error(transparent)]
     Cache(#[from] CacheError),
 }

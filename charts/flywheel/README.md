@@ -2,7 +2,7 @@
 
 This chart deploys independent Flywheel cache shards as a StatefulSet and publishes their
 ready Pod identities through a headless Service. It can also deploy a shared `flywheel
-agent` tier, or leave routing to agents that run beside client workloads.
+router` tier, or leave routing to routers that run beside client workloads.
 
 ## Requirements
 
@@ -12,7 +12,7 @@ agent` tier, or leave routing to agents that run beside client workloads.
 - Cluster DNS with headless-Service SRV records
 - The Prometheus Operator CRDs only when `monitoring.serviceMonitor.enabled=true`
 
-The agent discovers shards through DNS. It does not access the Kubernetes API and receives
+The router discovers shards through DNS. It does not access the Kubernetes API and receives
 no RBAC permissions or service-account token by default.
 
 ## Install
@@ -35,7 +35,7 @@ shards:
     limits:
       memory: 8Gi
 
-agent:
+router:
   replicas: 3
 ```
 
@@ -53,31 +53,32 @@ name is `_flywheel._tcp.flywheel-shards.cache.svc.cluster.local`.
 
 ## Topologies
 
-### Shared agent tier
+### Shared router tier
 
-The default chart deploys an agent Deployment and a client-facing Service. Every agent
+The default chart deploys a router Deployment and a client-facing Service. Every router
 computes the same consistent-hash ring from the ready shard SRV records. Clients use the
 Service and never contact a shard directly.
 
-This topology is appropriate for general package and build-cache traffic.
+This topology is appropriate for general package and build-cache traffic, including
+`cacheprog` prefetch.
 
-### Pod-local agents
+### Pod-local routers
 
-For build workloads, an agent can run in every client Pod and listen on localhost. Disable
+For build workloads, a router can run in every client Pod and listen on localhost. Disable
 the shared tier while retaining the StatefulSet and headless Service:
 
 ```text
 helm upgrade --install flywheel charts/flywheel \
   --namespace cache \
-  --set agent.enabled=false \
+  --set router.enabled=false \
   --set service.enabled=false
 ```
 
 Configure each sidecar with the chart's SRV name and point its workload at
-`http://127.0.0.1:9080`. This is the required topology for `cacheprog` prefetch
-against replicated shards: the session-manifest GET and each parallel prefetch download
-are ordinary cache requests the sidecar routes to the shard that owns them. See the
-[operations guide](../../docs/operations.md#pod-local-agent-sidecar) for a complete Pod
+`http://127.0.0.1:9080`. Both the shared router Service and a pod-local router sidecar
+route `cacheprog` session-manifest GETs and parallel prefetch downloads to the shard that
+owns them; the sidecar removes the extra Service hop. See the
+[operations guide](../../docs/operations.md#pod-local-router-sidecar) for a complete Pod
 fragment and rollout checks. The recommended native sidecar lifecycle is stable in
 Kubernetes 1.33; Kubernetes 1.32 clusters can use the regular multi-container form with an
 explicit startup wait.
@@ -117,23 +118,25 @@ until examined.
 
 ## Scheduling and updates
 
-The chart uses soft hostname topology spread for shards and agents. Change
+The chart uses soft hostname topology spread for shards and routers. Change
 `topologySpread.whenUnsatisfiable` to `DoNotSchedule` only if the cluster always has enough
 eligible topology domains; otherwise a zone or node shortage can block recovery.
 
 Shard updates are ordered and wait for semantic readiness. A joining or leaving ordinal
 changes the hash ring and intentionally makes some keys cold. Roll out one shard at a time,
-observe agent membership and cache bypass metrics, and avoid combining a version rollout
-with a replica-count change.
+observe router membership and cache bypass metrics, and avoid combining a version rollout
+with a replica-count change. For zero-drop rolling updates while DNS/EndpointSlice updates
+propagate, configure a Kubernetes native `preStop` sleep under `shards.lifecycle` or
+`router.lifecycle` (e.g., `preStop: { sleep: { seconds: 5 } }`).
 
 The default PDBs use `maxUnavailable: 1`. Adjust them alongside replica counts and any
 cluster-autoscaler policy. A singleton needs `minAvailable: 1` if voluntary eviction must
 be blocked.
 
-Only the stateless shared agent Deployment supports an HPA:
+Only the stateless shared router Deployment supports an HPA:
 
 ```yaml
-agent:
+router:
   autoscaling:
     enabled: true
     minReplicas: 3
@@ -168,14 +171,17 @@ particular controller.
 
 `networkPolicy.enabled` adds ingress-only policies:
 
-- shard ingress is limited to the chart-managed agent Pods plus any
+- shard ingress is limited to the chart-managed router Pods plus any
   `networkPolicy.shards.additionalIngress` peers;
-- shared-agent ingress is unrestricted unless `networkPolicy.agent.ingress` is set;
+- shared-router ingress is unrestricted unless `networkPolicy.router.ingress` is set;
 - egress remains unrestricted because DNS and package upstream destinations are
   deployment-specific.
 
 Sidecar-only installations must supply `networkPolicy.shards.additionalIngress` before
-enabling the policy. Label client Pods consistently and select only those labels.
+enabling the policy. Label client Pods consistently and select only those labels. When both
+`networkPolicy.enabled=true` and `monitoring.serviceMonitor.enabled=true`, also add your
+Prometheus scraper pods to `networkPolicy.shards.additionalIngress` so shard `/metrics`
+scrapes are permitted.
 
 ## Monitoring
 
@@ -189,21 +195,23 @@ monitoring:
       release: kube-prometheus-stack
 ```
 
-This creates separate ServiceMonitors for the shard and shared-agent Services. In a
-sidecar-only topology, scrape sidecar agents through the workload's own PodMonitor or
+This creates separate ServiceMonitors for the shard and shared-router Services. In a
+sidecar-only topology, scrape sidecar routers through the workload's own PodMonitor or
 ServiceMonitor because they are outside this chart's ownership.
 
-Do not use the agent readiness endpoint as proof of ring health. It remains ready with an
+Do not use the router readiness endpoint as proof of ring health. It remains ready with an
 empty ring so build-cache reads can fail open as misses and writes can bypass. Alert on
-`flywheel_agent_ring_members`, ejections, forward failures, and the `/status` membership
+`flywheel_router_ring_members`, ejections, forward failures, and the `/status` membership
 view.
 
 ## Configuration notes
 
 - Pin `image.digest` for reproducible production rollouts. It takes precedence over
   `image.tag`.
-- Large byte and second values under `shards.config` and `agent` are strings so Helm does
+- Large byte and second values under `shards.config` and `router` are strings so Helm does
   not serialize them as floating-point environment values.
+- Set `shards.config.publicUrl` when running behind an ingress or reverse proxy so Cargo
+  `config.json` and npm tarball URLs advertise the external URL consistently.
 - `extraEnv` and `extraEnvFrom` support secret references and settings not modeled by the
   chart. Do not duplicate chart-managed environment names.
 - PVCs keep their original StorageClass and size semantics across upgrades. Expanding a

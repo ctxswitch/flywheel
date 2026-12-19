@@ -1,6 +1,6 @@
 //! HTTP build-cache client helpers and telemetry header constants.
 
-/// Telemetry-only header naming why a request was sent. The shard and routing agent
+/// Telemetry-only header naming why a request was sent. The shard and router
 /// count speculative prefetch traffic separately from foreground traffic; the header
 /// never changes routing, admission, or the response.
 ///

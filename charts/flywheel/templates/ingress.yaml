@@ -4,7 +4,7 @@ kind: Ingress
 metadata:
   name: {{ include "flywheel.fullname" . }}
   labels:
-    {{- $labels := include "flywheel.agentLabels" . | fromYaml }}
+    {{- $labels := include "flywheel.routerLabels" . | fromYaml }}
     {{- toYaml (merge $labels .Values.ingress.labels) | nindent 4 }}
   {{- with (mergeOverwrite (dict) .Values.commonAnnotations .Values.ingress.annotations) }}
   annotations:

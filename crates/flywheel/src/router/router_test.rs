@@ -1,4 +1,4 @@
-use super::{AgentOptions, RouteClass, classify};
+use super::{RouteClass, RouterOptions, classify};
 use axum::http::Method;
 use std::time::Duration;
 
@@ -11,10 +11,12 @@ fn raw_artifact_and_bazel_cas_share_a_routing_object() {
     assert_eq!(raw.kind, "artifact");
     assert_eq!(cas.kind, "artifact");
     assert_eq!(raw.id, cas.id);
-    // The raw artifact API keeps its durable error semantics while the CAS
-    // route fails open as a build-cache write.
+    // Both raw artifact and Bazel CAS writes keep durable error semantics so
+    // an unavailable CAS shard never lets Bazel publish a dangling AC entry.
     assert_eq!(raw.class, RouteClass::Passthrough);
-    assert_eq!(cas.class, RouteClass::BuildCacheWrite);
+    assert_eq!(cas.class, RouteClass::Passthrough);
+    let cas_read = classify(&Method::GET, &format!("/build-cache/bazel/cas/{DIGEST}"));
+    assert_eq!(cas_read.class, RouteClass::BuildCacheRead);
 }
 
 #[test]
@@ -72,14 +74,14 @@ fn unrecognized_paths_fall_back_to_the_full_path_key() {
 }
 
 #[test]
-fn agent_options_validate_rejects_zero_bounds_and_blank_srv() {
-    let valid = AgentOptions {
+fn router_options_validate_rejects_zero_bounds_and_blank_srv() {
+    let valid = RouterOptions {
         srv: "_flywheel._tcp.shards.svc".to_owned(),
         refresh_max: Duration::from_secs(30),
         failure_limit: 1,
         retry_timeout: Duration::from_secs(30),
         connect_timeout: Duration::from_secs(5),
-        deadline: Duration::from_secs(60),
+        idle_read_timeout: Duration::from_secs(60),
     };
     assert!(valid.validate().is_ok());
 
@@ -91,7 +93,11 @@ fn agent_options_validate_rejects_zero_bounds_and_blank_srv() {
     zero_failure.failure_limit = 0;
     assert!(zero_failure.validate().is_err());
 
-    let mut zero_deadline = valid;
-    zero_deadline.deadline = Duration::ZERO;
-    assert!(zero_deadline.validate().is_err());
+    let mut zero_retry = valid.clone();
+    zero_retry.retry_timeout = Duration::ZERO;
+    assert!(zero_retry.validate().is_err());
+
+    let mut zero_idle_read = valid;
+    zero_idle_read.idle_read_timeout = Duration::ZERO;
+    assert!(zero_idle_read.validate().is_err());
 }

@@ -7,7 +7,7 @@ async fn main() -> anyhow::Result<()> {
     init_logging(cli.debug);
     match cli.command {
         Command::Serve(arguments) => flywheel::serve(*arguments).await,
-        Command::Agent(arguments) => flywheel::agent::run(arguments).await,
+        Command::Router(arguments) => flywheel::router::run(arguments).await,
     }
 }
 

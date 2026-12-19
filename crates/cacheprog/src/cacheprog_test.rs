@@ -784,11 +784,12 @@ async fn prefetch_concurrency_zero_fetches_only_the_manifest() {
     );
 }
 
-/// A foreground get for an output whose download is still queued behind the
-/// saturated pool must also wait: the in-flight marker is registered when the
-/// download is enqueued, not when it reaches the semaphore.
+/// A foreground get for an output that a prefetch worker is actively downloading
+/// waits for that in-flight download (zero duplicate transfer), while a foreground
+/// get for a queued-but-unstarted output overtakes the prefetch queue immediately
+/// without head-of-line blocking (and the worker later skips it once on disk).
 #[tokio::test]
-async fn foreground_get_waits_for_a_queued_prefetch_download() {
+async fn foreground_get_waits_for_active_prefetch_and_overtakes_queued_items() {
     let bodies_by_action: HashMap<String, Vec<u8>> = HashMap::from([
         (format!("{:064x}", 1), b"first contended body".to_vec()),
         (format!("{:064x}", 2), b"second contended body".to_vec()),
@@ -825,7 +826,8 @@ async fn foreground_get_waits_for_a_queued_prefetch_download() {
                     }
                     requested.lock().unwrap().push(key.clone());
                     // Only the first object request blocks; with concurrency 1 it
-                    // pins the pool while the other download waits in the queue.
+                    // pins the single prefetch worker while the other item remains
+                    // unstarted in the queue.
                     if object_requests.fetch_add(1, Ordering::Relaxed) == 0 {
                         download_started.notify_one();
                         release_download.notified().await;
@@ -853,29 +855,20 @@ async fn foreground_get_waits_for_a_queued_prefetch_download() {
         1,
         Arc::clone(&state),
     ));
-    // One download is blocked inside the server; the other sits queued behind
-    // the exhausted semaphore, so its output exists only as an enqueue-time
-    // marker.
     download_started.notified().await;
-    let blocked_key = requested.lock().unwrap()[0].clone();
+    let active_key = requested.lock().unwrap()[0].clone();
+    let active_action = active_key.strip_prefix("go-").unwrap().to_owned();
     let queued_action = bodies_by_action
         .keys()
-        .find(|action| format!("go-{action}") != blocked_key)
+        .find(|action| *action != &active_action)
         .unwrap()
         .clone();
+    let active_body = bodies_by_action[&active_action].clone();
     let queued_body = bodies_by_action[&queued_action].clone();
 
-    let released = Arc::new(AtomicBool::new(false));
-    let releaser = tokio::spawn({
-        let release_download = Arc::clone(&release_download);
-        let released = Arc::clone(&released);
-        async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            released.store(true, Ordering::SeqCst);
-            release_download.notify_one();
-        }
-    });
-    let response = super::get(
+    // 1. Foreground get for the queued (unstarted) item must complete immediately
+    //    while the prefetch worker is still blocked on the active item.
+    let queued_response = super::get(
         &client,
         &base,
         directory.path(),
@@ -890,29 +883,122 @@ async fn foreground_get_waits_for_a_queued_prefetch_download() {
     )
     .await
     .unwrap();
+    assert!(!queued_response.miss);
+    assert_eq!(
+        hex::encode(&queued_response.output_id),
+        hex::encode(sha2::Sha256::digest(&queued_body))
+    );
+
+    // 2. Foreground get for the actively downloading item waits for the worker
+    //    instead of issuing a duplicate network request.
+    let released = Arc::new(AtomicBool::new(false));
+    let releaser = tokio::spawn({
+        let release_download = Arc::clone(&release_download);
+        let released = Arc::clone(&released);
+        async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            released.store(true, Ordering::SeqCst);
+            release_download.notify_one();
+        }
+    });
+    let active_response = super::get(
+        &client,
+        &base,
+        directory.path(),
+        &state,
+        Request {
+            id: 6,
+            command: "get".into(),
+            action_id: hex::decode(&active_action).unwrap(),
+            output_id: Vec::new(),
+            body_size: 0,
+        },
+    )
+    .await
+    .unwrap();
     assert!(
         released.load(Ordering::SeqCst),
-        "the get must wait on the queued download's marker, not fetch on its own"
+        "foreground get must coalesce with an actively downloading prefetch item"
     );
+    assert!(!active_response.miss);
+    assert_eq!(
+        hex::encode(&active_response.output_id),
+        hex::encode(sha2::Sha256::digest(&active_body))
+    );
+
     prefetch.await.unwrap();
     releaser.await.unwrap();
     server.abort();
 
-    assert!(!response.miss);
-    assert_eq!(
-        hex::encode(&response.output_id),
-        hex::encode(sha2::Sha256::digest(&queued_body))
-    );
-    assert_eq!(
-        requested
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|key| **key == format!("go-{queued_action}"))
-            .count(),
-        1,
-        "the queued output must cross the network exactly once"
-    );
+    for action in [&active_action, &queued_action] {
+        assert_eq!(
+            requested
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|key| **key == format!("go-{action}"))
+                .count(),
+            1,
+            "each object must cross the network exactly once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_errors_degrade_to_miss_on_get_and_local_success_on_put() {
+    let app = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+    let (address, server) = serve(app).await;
+    let base = reqwest::Url::parse(&format!("http://{address}/build-cache/http/")).unwrap();
+    let client = reqwest::Client::new();
+    let directory = tempfile::tempdir().unwrap();
+    let state = session::SessionState::default();
+
+    let action_id = hex::decode(format!("{:064x}", 9)).unwrap();
+    let get_resp = super::get(
+        &client,
+        &base,
+        directory.path(),
+        &state,
+        Request {
+            id: 1,
+            command: "get".into(),
+            action_id: action_id.clone(),
+            output_id: Vec::new(),
+            body_size: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(get_resp.miss);
+    assert!(get_resp.err.is_empty());
+
+    let body = b"locally cached despite remote 503";
+    let output_id = sha2::Sha256::digest(body).to_vec();
+    let encoded_body = serde_json::to_vec(&base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        body,
+    ))
+    .unwrap();
+    let put_resp = super::put(
+        &client,
+        &base,
+        directory.path(),
+        &state,
+        Request {
+            id: 2,
+            command: "put".into(),
+            action_id,
+            output_id,
+            body_size: body.len() as u64,
+        },
+        &encoded_body,
+    )
+    .await
+    .unwrap();
+    assert!(put_resp.err.is_empty());
+    assert_eq!(std::fs::read(&put_resp.disk_path).unwrap(), body);
+
+    server.abort();
 }
 
 /// Zero-size actions all resolve to the one empty output: prefetch synthesizes

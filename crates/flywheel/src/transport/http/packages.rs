@@ -39,8 +39,18 @@ pub(super) struct CargoCratePath {
 pub(super) async fn go(
     State(state): State<Arc<AppState>>,
     Path(path): Path<ProxyPath>,
+    headers: HeaderMap,
 ) -> Response {
-    fetch(&state, Protocol::Go, &path.path, Transform::None).await
+    fetch(
+        &state,
+        Protocol::Go,
+        &path.path,
+        Transform::None,
+        &headers,
+        None,
+        false,
+    )
+    .await
 }
 
 pub(super) async fn python_simple(
@@ -63,12 +73,22 @@ async fn fetch_python_simple(state: &Arc<AppState>, path: &str, headers: &Header
     let Some(transform) = Transform::python_simple(path, accept.as_deref()) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
-    fetch(state, Protocol::Python, path, transform).await
+    fetch(
+        state,
+        Protocol::Python,
+        path,
+        transform,
+        headers,
+        None,
+        true,
+    )
+    .await
 }
 
 pub(super) async fn python_file(
     State(state): State<Arc<AppState>>,
     Path(path): Path<EncodedPath>,
+    headers: HeaderMap,
 ) -> Response {
     let (encoded, suffix) = [".metadata", ".asc"]
         .into_iter()
@@ -78,7 +98,7 @@ pub(super) async fn python_file(
                 .map(|encoded| (encoded, suffix))
         })
         .unwrap_or((&path.encoded, ""));
-    fetch_encoded(&state, Protocol::Python, encoded, suffix).await
+    fetch_encoded(&state, Protocol::Python, encoded, suffix, &headers).await
 }
 
 pub(super) async fn npm(
@@ -87,25 +107,53 @@ pub(super) async fn npm(
     headers: HeaderMap,
 ) -> Response {
     if let Some(encoded) = path.path.strip_prefix(NPM_TARBALL_SUBPATH) {
-        return fetch_encoded(&state, Protocol::Npm, encoded, "").await;
+        return fetch_encoded(&state, Protocol::Npm, encoded, "", &headers).await;
     }
     let accept = joined_header(&headers, header::ACCEPT);
     let Some(transform) = Transform::npm_metadata(accept.as_deref()) else {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     };
-    fetch(&state, Protocol::Npm, &path.path, transform).await
+    let Some(public_base) = state.proxy.resolve_public_base(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    fetch(
+        &state,
+        Protocol::Npm,
+        &path.path,
+        transform,
+        &headers,
+        Some(public_base.as_str()),
+        true,
+    )
+    .await
 }
 
 pub(super) async fn cargo_index(
     State(state): State<Arc<AppState>>,
     Path(path): Path<ProxyPath>,
+    headers: HeaderMap,
 ) -> Response {
-    fetch(&state, Protocol::CargoIndex, &path.path, Transform::None).await
+    fetch(
+        &state,
+        Protocol::CargoIndex,
+        &path.path,
+        Transform::None,
+        &headers,
+        None,
+        false,
+    )
+    .await
 }
 
-pub(super) async fn cargo_config() -> Response {
+pub(super) async fn cargo_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(public_base) = state.proxy.resolve_public_base(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     Json(serde_json::json!({
-        "dl": CARGO_CRATES_PREFIX,
+        "dl": format!("{public_base}{CARGO_CRATES_PREFIX}"),
         "api": null,
         "auth-required": false,
     }))
@@ -115,16 +163,40 @@ pub(super) async fn cargo_config() -> Response {
 pub(super) async fn cargo_crate(
     State(state): State<Arc<AppState>>,
     Path(path): Path<CargoCratePath>,
+    headers: HeaderMap,
 ) -> Response {
-    fetch_cargo_crate(&state, &path.name, &path.version).await
+    fetch_cargo_crate(&state, &path.name, &path.version, &headers).await
 }
 
-async fn fetch_cargo_crate(state: &Arc<AppState>, name: &str, version: &str) -> Response {
-    if name.is_empty() || version.is_empty() || name.contains('/') || version.contains('/') {
+fn valid_cargo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains("..")
+}
+
+async fn fetch_cargo_crate(
+    state: &Arc<AppState>,
+    name: &str,
+    version: &str,
+    headers: &HeaderMap,
+) -> Response {
+    if !valid_cargo_segment(name) || !valid_cargo_segment(version) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let path = format!("{name}/{name}-{version}.crate");
-    fetch(state, Protocol::CargoCrate, &path, Transform::None).await
+    fetch(
+        state,
+        Protocol::CargoCrate,
+        &path,
+        Transform::None,
+        headers,
+        None,
+        false,
+    )
+    .await
 }
 
 async fn fetch(
@@ -132,12 +204,19 @@ async fn fetch(
     protocol: Protocol,
     path: &str,
     transform: Transform,
+    headers: &HeaderMap,
+    public_base: Option<&str>,
+    vary_accept: bool,
 ) -> Response {
     let Some(permit) = acquire_foreground(state) else {
         return busy_response();
     };
-    match state.proxy.fetch(protocol, path, transform).await {
-        Ok(outcome) => outcome_response(outcome, permit).await,
+    match state
+        .proxy
+        .fetch(protocol, path, transform, public_base)
+        .await
+    {
+        Ok(outcome) => outcome_response(outcome, headers, vary_accept, permit).await,
         Err(error) => proxy_failure(error),
     }
 }
@@ -147,6 +226,7 @@ async fn fetch_encoded(
     protocol: Protocol,
     encoded: &str,
     suffix: &str,
+    headers: &HeaderMap,
 ) -> Response {
     let Some(permit) = acquire_foreground(state) else {
         return busy_response();
@@ -156,15 +236,20 @@ async fn fetch_encoded(
         .fetch_encoded_url(protocol, encoded, suffix)
         .await
     {
-        Ok(outcome) => outcome_response(outcome, permit).await,
+        Ok(outcome) => outcome_response(outcome, headers, false, permit).await,
         Err(error) => proxy_failure(error),
     }
 }
 
-async fn outcome_response(outcome: ProxyOutcome, permit: ForegroundPermit) -> Response {
-    match outcome {
+async fn outcome_response(
+    outcome: ProxyOutcome,
+    headers: &HeaderMap,
+    vary_accept: bool,
+    permit: ForegroundPermit,
+) -> Response {
+    let mut response = match outcome {
         ProxyOutcome::Artifact(located) => {
-            serve_located_artifact(located, &HeaderMap::new(), false, permit).await
+            serve_located_artifact(located, headers, false, permit).await
         }
         ProxyOutcome::Upstream {
             status,
@@ -176,7 +261,13 @@ async fn outcome_response(outcome: ProxyOutcome, permit: ForegroundPermit) -> Re
             body,
             content_type,
         } => upstream_response(status, content_type, body_with_permit(body, permit)),
+    };
+    if vary_accept {
+        response
+            .headers_mut()
+            .append(header::VARY, header::HeaderValue::from_static("accept"));
     }
+    response
 }
 
 /// Passes an upstream response through unchanged apart from its content type, whether
@@ -193,9 +284,10 @@ fn proxy_failure(error: ProxyError) -> Response {
     match error {
         ProxyError::Busy => busy_response(),
         ProxyError::DisallowedOrigin => StatusCode::FORBIDDEN.into_response(),
-        ProxyError::InvalidEncodedUrl | ProxyError::Url(_) | ProxyError::Malformed(_) => {
-            StatusCode::BAD_GATEWAY.into_response()
-        }
+        ProxyError::InvalidEncodedUrl
+        | ProxyError::Url(_)
+        | ProxyError::Malformed(_)
+        | ProxyError::ResponseTooLarge => StatusCode::BAD_GATEWAY.into_response(),
         error => {
             tracing::warn!(error = %error, "package upstream request failed");
             StatusCode::BAD_GATEWAY.into_response()

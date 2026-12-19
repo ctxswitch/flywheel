@@ -5,7 +5,7 @@ use crate::telemetry::{
 use prometheus::{Histogram, IntCounter, IntGauge, Registry};
 use std::time::Duration;
 
-pub(super) struct AgentMetrics {
+pub(super) struct RouterMetrics {
     registry: Registry,
     pub(super) requests: IntCounter,
     pub(super) forwarded: IntCounter,
@@ -28,105 +28,105 @@ pub(super) struct AgentMetrics {
     ring_ejected: IntGauge,
 }
 
-impl AgentMetrics {
+impl RouterMetrics {
     pub(super) fn new() -> prometheus::Result<Self> {
         let registry = Registry::new();
         Ok(Self {
             requests: int_counter(
                 &registry,
-                "flywheel_agent_requests_total",
-                "Requests received by the routing agent.",
+                "flywheel_router_requests_total",
+                "Requests received by the shard router.",
             )?,
             forwarded: int_counter(
                 &registry,
-                "flywheel_agent_forwarded_total",
+                "flywheel_router_forwarded_total",
                 "Requests forwarded to a shard.",
             )?,
             forward_duration: histogram(
                 &registry,
-                "flywheel_agent_forward_duration_seconds",
-                "Time from agent request receipt until response headers are ready.",
+                "flywheel_router_forward_duration_seconds",
+                "Time from router request receipt until response headers are ready.",
                 request_buckets(),
             )?,
             forward_failures: int_counter(
                 &registry,
-                "flywheel_agent_forward_failures_total",
-                "Shard connection failures and send timeouts.",
+                "flywheel_router_forward_failures_total",
+                "Shard forward send failures.",
             )?,
             synthesized_misses: int_counter(
                 &registry,
-                "flywheel_agent_synthesized_misses_total",
+                "flywheel_router_synthesized_misses_total",
                 "Build-cache misses synthesized without a shard response.",
             )?,
             synthesized_bypasses: int_counter(
                 &registry,
-                "flywheel_agent_synthesized_write_bypasses_total",
+                "flywheel_router_synthesized_write_bypasses_total",
                 "Build-cache write successes synthesized without storing the body.",
             )?,
             unavailable: int_counter(
                 &registry,
-                "flywheel_agent_unavailable_total",
+                "flywheel_router_unavailable_total",
                 "Non-build-cache requests that could not reach an owner.",
             )?,
             ejections: int_counter(
                 &registry,
-                "flywheel_agent_ejections_total",
+                "flywheel_router_ejections_total",
                 "Shard ejections from the routing ring.",
             )?,
             prefetch_requests: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_requests_total",
-                "Prefetch requests received by the routing agent.",
+                "flywheel_router_prefetch_requests_total",
+                "Prefetch requests received by the shard router.",
             )?,
             prefetch_hits: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_hits_total",
+                "flywheel_router_prefetch_hits_total",
                 "Prefetch requests answered successfully by a shard.",
             )?,
             prefetch_misses: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_misses_total",
+                "flywheel_router_prefetch_misses_total",
                 "Prefetch requests answered with a cache miss.",
             )?,
             prefetch_unavailable: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_unavailable_total",
+                "flywheel_router_prefetch_unavailable_total",
                 "Prefetch requests unavailable because no shard produced a cache response.",
             )?,
             prefetch_response_bytes: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_response_bytes_total",
-                "Prefetch response bytes actually streamed through the agent.",
+                "flywheel_router_prefetch_response_bytes_total",
+                "Prefetch response bytes actually streamed through the router.",
             )?,
             prefetch_in_flight: int_gauge(
                 &registry,
-                "flywheel_agent_prefetch_in_flight",
-                "Prefetch response bodies currently streaming through the agent.",
+                "flywheel_router_prefetch_in_flight",
+                "Prefetch response bodies currently streaming through the router.",
             )?,
             prefetch_completed: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_completed_total",
+                "flywheel_router_prefetch_completed_total",
                 "Prefetch response bodies streamed to completion.",
             )?,
             prefetch_cancelled: int_counter(
                 &registry,
-                "flywheel_agent_prefetch_cancelled_total",
+                "flywheel_router_prefetch_cancelled_total",
                 "Prefetch response bodies dropped before completion.",
             )?,
             prefetch_transfer_duration: histogram(
                 &registry,
-                "flywheel_agent_prefetch_transfer_duration_seconds",
-                "Prefetch response body lifetime through the agent.",
+                "flywheel_router_prefetch_transfer_duration_seconds",
+                "Prefetch response body lifetime through the router.",
                 transfer_buckets(),
             )?,
             ring_members: int_gauge(
                 &registry,
-                "flywheel_agent_ring_members",
+                "flywheel_router_ring_members",
                 "Members in the current routing ring.",
             )?,
             ring_ejected: int_gauge(
                 &registry,
-                "flywheel_agent_ring_ejected",
+                "flywheel_router_ring_ejected",
                 "Members currently ejected from the routing ring.",
             )?,
             registry,
@@ -140,7 +140,7 @@ impl AgentMetrics {
     }
 }
 
-impl PrefetchRecorder for AgentMetrics {
+impl PrefetchRecorder for RouterMetrics {
     fn prefetch_started(&self) -> i64 {
         self.prefetch_requests.inc();
         self.prefetch_in_flight.inc();

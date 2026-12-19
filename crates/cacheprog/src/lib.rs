@@ -34,13 +34,38 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 pub async fn run(options: Options) -> anyhow::Result<()> {
     let reader = BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
-    run_with_shutdown(options, reader, writer, async {
+    run_with_shutdown(options, reader, writer, shutdown_signal()).await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::debug!(%error, "shutdown signal failed");
+            tracing::debug!(%error, "SIGINT handler failed");
+            std::future::pending::<()>().await;
         }
-        tracing::debug!(component = "cacheprog", "shutdown requested");
-    })
-    .await
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "SIGTERM handler failed");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    let signal = tokio::select! {
+        () = ctrl_c => "SIGINT",
+        () = terminate => "SIGTERM",
+    };
+    tracing::debug!(component = "cacheprog", signal, "shutdown requested");
 }
 
 /// The protocol loop over arbitrary IO: `run` binds it to stdio; integration
@@ -72,7 +97,8 @@ where
     let directory =
         store::cache_directory(options.cache_dir.as_deref(), options.ephemeral_cache).await?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
         .build()?;
 
     let session_state = Arc::new(SessionState::default());
@@ -265,8 +291,12 @@ async fn put(
     let disk_path = store::write_disk_file(directory, &output, &body).await?;
     let action = hex::encode(&request.action_id);
     // One upload per object: the body lives directly under the per-action key, and
-    // server-side content addressing preserves dedup across actions.
-    remote::send_put(client, base, &remote::go_action_key(&action), body).await?;
+    // server-side content addressing preserves dedup across actions. Remote cache
+    // failures degrade gracefully so transient server blips never abort `go build`.
+    if let Err(error) = remote::send_put(client, base, &remote::go_action_key(&action), body).await
+    {
+        tracing::debug!(%error, "remote cache PUT failed; continuing with local object");
+    }
     session.record_used(action, output, request.body_size);
     Ok(Response {
         id: request.id,
@@ -287,10 +317,10 @@ async fn get(
     // answers with zero requests. The file only exists if something verified it.
     if let Some(entry) = session.manifest_entry(&action) {
         let path = directory.join(&entry.output);
-        // If the prefetch pool is pulling this exact object, wait for it instead
-        // of downloading the same bytes again: Go's own build parallelism bounds
-        // the waiters, and the signal fires however the download ends, so a
-        // failed one simply falls through to the ordinary request below.
+        // If a prefetch worker is actively downloading this exact object right
+        // now, wait for it instead of fetching the same bytes twice. Queued but
+        // unstarted entries are not marked in-flight so foreground gets never
+        // suffer head-of-line blocking behind thousands of speculative prefetches.
         let mut present = store::file_has_size(&path, entry.size).await;
         if !present && let Some(mut pending) = session.download_in_progress(&entry.output) {
             let _ = pending.changed().await;
@@ -311,20 +341,42 @@ async fn get(
             });
         }
     }
-    let Some(response) = remote::send_get(client, base, &remote::go_action_key(&action)).await?
-    else {
-        return Ok(Response {
-            id: request.id,
-            miss: true,
-            ..Response::default()
-        });
+    // Remote cache errors degrade to an ordinary cache miss rather than aborting
+    // the Go build.
+    let response = match remote::send_get(client, base, &remote::go_action_key(&action)).await {
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            return Ok(Response {
+                id: request.id,
+                miss: true,
+                ..Response::default()
+            });
+        }
+        Err(error) => {
+            tracing::debug!(%error, "remote cache GET failed; degrading to miss");
+            return Ok(Response {
+                id: request.id,
+                miss: true,
+                ..Response::default()
+            });
+        }
     };
     let etag = response
         .headers()
         .get(reqwest::header::ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = response.bytes().await?;
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::debug!(%error, "remote cache GET body failed; degrading to miss");
+            return Ok(Response {
+                id: request.id,
+                miss: true,
+                ..Response::default()
+            });
+        }
+    };
     // The put-side check guarantees the stored body's hash IS the output ID.
     let output = hex::encode(Sha256::digest(&body));
     if let Some(expected) = etag

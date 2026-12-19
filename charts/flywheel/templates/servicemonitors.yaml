@@ -32,15 +32,15 @@ spec:
       relabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-{{- if and .Values.agent.enabled .Values.service.enabled }}
+{{- if and .Values.router.enabled .Values.service.enabled }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "flywheel.agentName" . }}
+  name: {{ include "flywheel.routerName" . }}
   namespace: {{ default .Release.Namespace .Values.monitoring.serviceMonitor.namespace }}
   labels:
-    {{- $labels := include "flywheel.agentLabels" . | fromYaml }}
+    {{- $labels := include "flywheel.routerLabels" . | fromYaml }}
     {{- toYaml (merge $labels .Values.monitoring.serviceMonitor.labels) | nindent 4 }}
   {{- with (mergeOverwrite (dict) .Values.commonAnnotations .Values.monitoring.serviceMonitor.annotations) }}
   annotations:
@@ -52,7 +52,7 @@ spec:
       - {{ .Release.Namespace }}
   selector:
     matchLabels:
-      {{- include "flywheel.agentSelector" . | nindent 6 }}
+      {{- include "flywheel.routerSelector" . | nindent 6 }}
   endpoints:
     - port: http
       path: /metrics
