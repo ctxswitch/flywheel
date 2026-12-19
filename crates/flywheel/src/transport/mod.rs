@@ -2,7 +2,10 @@ pub mod http;
 pub(crate) mod routes;
 
 use crate::telemetry::{MakeRequestUlid, REQUEST_ID_HEADER};
-use ::http::{HeaderMap, header};
+use ::http::{
+    HeaderMap,
+    header::{self, AsHeaderName},
+};
 use axum::{Router, extract::Request};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
@@ -12,14 +15,19 @@ use tower_http::{
     trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer},
 };
 
+/// Returns a header's UTF-8/ASCII string value when present and valid.
+pub(crate) fn header_str(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
+    headers.get(name)?.to_str().ok()
+}
+
+/// Returns a header's owned string value when present and valid.
+pub(crate) fn header_string(headers: &HeaderMap, name: impl AsHeaderName) -> Option<String> {
+    header_str(headers, name).map(str::to_owned)
+}
+
 /// Parses a `Content-Length` header so uploads can size their reservation up front.
 pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()
+    header_str(headers, header::CONTENT_LENGTH)?.parse().ok()
 }
 
 /// Applies the shared request-ID assignment/propagation and HTTP tracing stack to a
