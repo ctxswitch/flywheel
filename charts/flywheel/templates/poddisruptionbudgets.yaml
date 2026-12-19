@@ -19,25 +19,25 @@ spec:
     matchLabels:
       {{- include "flywheel.shardSelector" . | nindent 6 }}
 {{- end }}
-{{- if and .Values.agent.enabled .Values.agent.podDisruptionBudget.enabled }}
+{{- if and .Values.router.enabled .Values.router.podDisruptionBudget.enabled }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "flywheel.agentPdbName" . }}
+  name: {{ include "flywheel.routerPdbName" . }}
   labels:
-    {{- include "flywheel.agentLabels" . | nindent 4 }}
+    {{- include "flywheel.routerLabels" . | nindent 4 }}
   {{- with .Values.commonAnnotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- if ne .Values.agent.podDisruptionBudget.minAvailable nil }}
-  minAvailable: {{ .Values.agent.podDisruptionBudget.minAvailable }}
+  {{- if ne .Values.router.podDisruptionBudget.minAvailable nil }}
+  minAvailable: {{ .Values.router.podDisruptionBudget.minAvailable }}
   {{- else }}
-  maxUnavailable: {{ .Values.agent.podDisruptionBudget.maxUnavailable }}
+  maxUnavailable: {{ .Values.router.podDisruptionBudget.maxUnavailable }}
   {{- end }}
   selector:
     matchLabels:
-      {{- include "flywheel.agentSelector" . | nindent 6 }}
+      {{- include "flywheel.routerSelector" . | nindent 6 }}
 {{- end }}

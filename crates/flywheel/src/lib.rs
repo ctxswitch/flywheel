@@ -1,4 +1,3 @@
-pub mod agent;
 mod artifact;
 pub mod cache;
 pub mod cli;
@@ -8,6 +7,7 @@ mod proxy;
 mod reference;
 #[cfg(test)]
 mod reference_test;
+pub mod router;
 mod storage;
 pub mod telemetry;
 mod transport;
@@ -59,7 +59,7 @@ impl Flywheel {
         )
         .await?;
         let metrics = Arc::new(Metrics::new(config.foreground_concurrency)?);
-        let space = Arc::new(SpaceLedger::new(free_space, config.space_policy()));
+        let space = SpaceLedger::open(free_space, config.space_policy()).await;
         let cache = Arc::new(CacheService::new(CacheDependencies {
             metadata,
             files,
@@ -68,6 +68,7 @@ impl Flywheel {
             clock: Arc::clone(&clock),
             metrics: Arc::clone(&metrics),
         }));
+        cache.record_space_metrics();
         cache.reconcile().await?;
         let proxy = Arc::new(ProxyService::new(
             Arc::clone(&cache),
@@ -113,8 +114,9 @@ impl Flywheel {
     /// full interval. Recency rotates once at the end of the tick rather than per
     /// pass so a multi-pass burst does not wipe warm heat from the previous window.
     pub async fn run_maintenance_burst(&self, cancellation: &CancellationToken) {
+        let mut refresh_before = true;
         loop {
-            let reclaimed = match self.run_maintenance_pass().await {
+            let reclaimed = match self.state.cache.run_maintenance_pass(refresh_before).await {
                 Ok(reclaimed) => reclaimed,
                 Err(error) => {
                     tracing::warn!(%error, "maintenance pass failed");
@@ -127,6 +129,9 @@ impl Flywheel {
             if !self.is_reclaiming() || cancellation.is_cancelled() {
                 break;
             }
+            // When `reclaimed > 0`, the pass already refreshed `SpaceLedger` after
+            // unlinking files so the next pass can avoid a redundant `statvfs`.
+            refresh_before = reclaimed == 0;
             if reclaimed == 0 {
                 // Still under pressure but nothing was evictable this pass; wait a short
                 // interval rather than spinning against an unchanging catalog.

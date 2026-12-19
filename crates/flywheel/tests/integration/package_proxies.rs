@@ -17,9 +17,14 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 async fn call(app: axum::Router, path: &str) -> axum::response::Response {
-    app.oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
+    app.oneshot(
+        Request::get(path)
+            .header(header::HOST, "flywheel.test")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap()
 }
 
 async fn call_accepting(
@@ -29,6 +34,7 @@ async fn call_accepting(
 ) -> axum::response::Response {
     app.oneshot(
         Request::get(path)
+            .header(header::HOST, "flywheel.test")
             .header(header::ACCEPT, accept)
             .body(Body::empty())
             .unwrap(),
@@ -210,10 +216,11 @@ async fn package_adapters_preserve_protocol_payloads_and_rewrite_downloads() {
 
     let npm = call(app.clone(), "/proxy/npm/demo").await;
     assert_eq!(npm.status(), StatusCode::OK);
+    assert_eq!(npm.headers()[header::VARY], "accept");
     let npm: Value =
         serde_json::from_slice(&to_bytes(npm.into_body(), usize::MAX).await.unwrap()).unwrap();
     let tarball = npm["dist"]["tarball"].as_str().unwrap();
-    assert!(tarball.starts_with("/proxy/npm/-/tarball/"));
+    assert!(tarball.starts_with("http://flywheel.test/proxy/npm/-/tarball/"));
     // A second metadata request is served from the five-minute reference cache.
     assert_eq!(
         call(app.clone(), "/proxy/npm/demo").await.status(),
@@ -232,6 +239,10 @@ async fn package_adapters_preserve_protocol_payloads_and_rewrite_downloads() {
         .unwrap(),
     )
     .unwrap();
+    assert_eq!(
+        cargo_config["dl"],
+        "http://flywheel.test/proxy/cargo/crates"
+    );
     assert_eq!(cargo_config["auth-required"], false);
     assert_eq!(
         to_bytes(
@@ -510,7 +521,7 @@ async fn npm_negotiates_and_separately_caches_install_and_full_metadata() {
         install["versions"]["1.0.0"]["dist"]["tarball"]
             .as_str()
             .unwrap()
-            .starts_with("/proxy/npm/-/tarball/")
+            .starts_with("http://flywheel.test/proxy/npm/-/tarball/")
     );
 
     let full = call_accepting(app.clone(), path, "application/json").await;
@@ -839,8 +850,11 @@ async fn npm_proxy_rewrites_scoped_package_tarballs() {
     let tarball = metadata["versions"]["1.0.0"]["dist"]["tarball"]
         .as_str()
         .unwrap();
-    assert!(tarball.starts_with("/proxy/npm/-/tarball/"));
-    let tarball = call(app, tarball).await;
+    let tarball_path = tarball
+        .strip_prefix("http://flywheel.test")
+        .expect("tarball URL should be absolute");
+    assert!(tarball_path.starts_with("/proxy/npm/-/tarball/"));
+    let tarball = call(app, tarball_path).await;
     assert_eq!(tarball.status(), StatusCode::OK);
     assert_eq!(
         to_bytes(tarball.into_body(), usize::MAX).await.unwrap(),
@@ -1361,6 +1375,176 @@ async fn cold_package_fetch_does_not_count_as_cache_hit() {
     assert!(
         metrics_after_warm.contains("flywheel_artifact_hits_total 1\n"),
         "warm fetch should count as one hit:\n{metrics_after_warm}"
+    );
+
+    server.abort();
+}
+
+/// Regression test for C2: when a cached package body is evicted while its
+/// ETag-bearing reference remains in RocksDB, Flywheel must not send
+/// `If-None-Match` and trap itself in a permanent 304 -> 502 loop.
+#[tokio::test]
+async fn evicted_etag_package_refetches_instead_of_looping_on_304() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/go/example.com/etag/@v/v1.0.0.zip",
+        get(move |headers: HeaderMap| {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if headers
+                    .get(header::IF_NONE_MATCH)
+                    .is_some_and(|v| v == "\"v1\"")
+                {
+                    return (StatusCode::NOT_MODIFIED, HeaderMap::new(), "").into_response();
+                }
+                let mut resp_headers = HeaderMap::new();
+                resp_headers.insert(header::ETAG, "\"v1\"".parse().unwrap());
+                (StatusCode::OK, resp_headers, "etag-zip-payload").into_response()
+            }
+        }),
+    );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    config.proxy_revalidation_seconds = 0;
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    let first = call(app.clone(), "/proxy/go/example.com/etag/@v/v1.0.0.zip").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(first.into_body(), usize::MAX).await.unwrap(),
+        "etag-zip-payload"
+    );
+
+    // Evict the backing body while the ETag reference stays in RocksDB.
+    std::fs::remove_dir_all(directory.path().join("artifacts/sha256")).unwrap();
+
+    let second = call(app, "/proxy/go/example.com/etag/@v/v1.0.0.zip").await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(second.into_body(), usize::MAX).await.unwrap(),
+        "etag-zip-payload"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn public_url_overrides_host_and_npm_only_rewrites_dist_tarball() {
+    let upstream = Router::new().route(
+        "/npm/demo",
+        get(|| async {
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({
+                    "name": "demo",
+                    "custom": {"tarball": "not-a-dist-tarball"},
+                    "versions": {
+                        "1.0.0": {
+                            "dist": {"tarball": "demo/-/demo-1.0.0.tgz"}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+        }),
+    );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.npm_upstream = format!("{base}/npm/");
+    config.public_url = Some("https://cache.internal:8443/".to_owned());
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    let cargo_config: Value = serde_json::from_slice(
+        &to_bytes(
+            call(app.clone(), "/proxy/cargo/index/config.json")
+                .await
+                .into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cargo_config["dl"],
+        "https://cache.internal:8443/proxy/cargo/crates"
+    );
+
+    let npm_resp = call(app, "/proxy/npm/demo").await;
+    assert_eq!(npm_resp.status(), StatusCode::OK);
+    assert_eq!(npm_resp.headers()[header::VARY], "accept");
+    let npm: Value =
+        serde_json::from_slice(&to_bytes(npm_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        npm["versions"]["1.0.0"]["dist"]["tarball"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://cache.internal:8443/proxy/npm/-/tarball/")
+    );
+    assert_eq!(npm["custom"]["tarball"], "not-a-dist-tarball");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxy_enforces_prefix_containment_metadata_limits_and_cached_ranges() {
+    let upstream = Router::new()
+        .route("/secret", get(|| async { "should-not-escape-prefix" }))
+        .route(
+            "/go/example.com/wheel/@v/v1.0.0.zip",
+            get(|| async { "0123456789abcdef" }),
+        )
+        .route(
+            "/npm/huge",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    "x".repeat(2048),
+                )
+            }),
+        );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    config.npm_upstream = format!("{base}/npm/");
+    config.max_metadata_bytes = 256;
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    // Escaping `/go/` to `/secret` on the same origin must be refused.
+    let escaped = call(app.clone(), "/proxy/go/..%2Fsecret").await;
+    assert_eq!(escaped.status(), StatusCode::FORBIDDEN);
+
+    // Oversized metadata is rejected cleanly with 502 rather than buffered unboundedly.
+    let huge = call(app.clone(), "/proxy/npm/huge").await;
+    assert_eq!(huge.status(), StatusCode::BAD_GATEWAY);
+
+    // Cached package downloads honor HTTP Range requests.
+    let first = call(app.clone(), "/proxy/go/example.com/wheel/@v/v1.0.0.zip").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let ranged = app
+        .oneshot(
+            Request::get("/proxy/go/example.com/wheel/@v/v1.0.0.zip")
+                .header(header::HOST, "flywheel.test")
+                .header(header::RANGE, "bytes=4-7")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        to_bytes(ranged.into_body(), usize::MAX).await.unwrap(),
+        "4567"
     );
 
     server.abort();

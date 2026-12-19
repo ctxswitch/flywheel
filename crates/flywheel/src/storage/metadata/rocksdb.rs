@@ -4,7 +4,10 @@ use crate::{
     reference::ReferenceKey,
     storage::records::{decode_record, encode_record},
 };
-use rocksdb::{ColumnFamilyDescriptor, DB, IteratorMode, Options, WriteBatch, WriteOptions};
+use rocksdb::{
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DB, IteratorMode, Options, WriteBatch,
+    WriteOptions,
+};
 use std::{path::Path, sync::Arc};
 
 const META: &str = "meta";
@@ -27,9 +30,25 @@ impl RocksMetadata {
             let mut options = Options::default();
             options.create_if_missing(true);
             options.create_missing_column_families(true);
-            let families = [META, ARTIFACTS, REFERENCES, EVICTION]
-                .into_iter()
-                .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
+            options.set_max_open_files(512);
+            options.set_keep_log_file_num(5);
+            options.set_max_total_wal_size(64 * 1024 * 1024);
+            let block_cache = Cache::new_lru_cache(64 * 1024 * 1024);
+            let cf_options = |write_buffer_bytes: usize, max_write_buffers: i32| {
+                let mut cf = Options::default();
+                let mut table = BlockBasedOptions::default();
+                table.set_block_cache(&block_cache);
+                cf.set_block_based_table_factory(&table);
+                cf.set_write_buffer_size(write_buffer_bytes);
+                cf.set_max_write_buffer_number(max_write_buffers);
+                cf
+            };
+            let families = [
+                ColumnFamilyDescriptor::new(META, cf_options(1024 * 1024, 2)),
+                ColumnFamilyDescriptor::new(ARTIFACTS, cf_options(16 * 1024 * 1024, 2)),
+                ColumnFamilyDescriptor::new(REFERENCES, cf_options(16 * 1024 * 1024, 2)),
+                ColumnFamilyDescriptor::new(EVICTION, cf_options(4 * 1024 * 1024, 2)),
+            ];
             let database = DB::open_cf_descriptors(&options, path, families)
                 .map(Arc::new)
                 .map_err(store_error)?;
@@ -78,6 +97,7 @@ impl RocksMetadata {
         metadata: ArtifactMetadata,
         reference: Option<(ReferenceKey, ReferenceRecord)>,
         durability: Durability,
+        replace_existing: bool,
     ) -> Result<bool, MetadataError> {
         let database = Arc::clone(&self.database);
         blocking(move || {
@@ -85,21 +105,34 @@ impl RocksMetadata {
             let eviction = database.cf_handle(EVICTION).ok_or_else(missing_cf)?;
             let references = database.cf_handle(REFERENCES).ok_or_else(missing_cf)?;
             let key = artifact_key(artifact);
-            let exists = database
+            let existing = database
                 .get_cf(&artifacts, key)
                 .map_err(store_error)?
-                .is_some();
+                .map(|bytes| decode_record::<ArtifactMetadata>(&bytes))
+                .transpose()?;
             let mut batch = WriteBatch::default();
-            if !exists {
-                batch.put_cf(&artifacts, key, encode_record(&metadata)?);
-                batch.put_cf(
-                    &eviction,
-                    eviction_key(metadata.eligible_at, artifact),
-                    // The queue row is its key: deadline and artifact are both encoded
-                    // there and the artifact record holds everything else.
-                    b"",
-                );
-            }
+            let created = match existing {
+                None => {
+                    batch.put_cf(&artifacts, key, encode_record(&metadata)?);
+                    batch.put_cf(
+                        &eviction,
+                        eviction_key(metadata.eligible_at, artifact),
+                        // The queue row is its key: deadline and artifact are both encoded
+                        // there and the artifact record holds everything else.
+                        b"",
+                    );
+                    true
+                }
+                Some(previous) if replace_existing => {
+                    if previous.eligible_at != metadata.eligible_at {
+                        batch.delete_cf(&eviction, eviction_key(previous.eligible_at, artifact));
+                        batch.put_cf(&eviction, eviction_key(metadata.eligible_at, artifact), b"");
+                    }
+                    batch.put_cf(&artifacts, key, encode_record(&metadata)?);
+                    false
+                }
+                Some(_) => false,
+            };
             if let Some((reference, record)) = reference {
                 batch.put_cf(
                     &references,
@@ -108,7 +141,7 @@ impl RocksMetadata {
                 );
             }
             write(&database, batch, durability)?;
-            Ok(!exists)
+            Ok(created)
         })
         .await
     }
@@ -160,7 +193,7 @@ impl RocksMetadata {
             let references = database.cf_handle(REFERENCES).ok_or_else(missing_cf)?;
             // No artifact-existence check: a reference is a non-pinning alias that
             // may dangle (its target can be evicted after binding, or live on a
-            // different shard behind the routing agent). Resolving a dangling
+            // different shard behind the router). Resolving a dangling
             // reference is an ordinary cache miss.
             let mut batch = WriteBatch::default();
             batch.put_cf(
@@ -231,32 +264,38 @@ impl RocksMetadata {
     }
 
     /// Atomically moves an artifact's eviction-queue row to a new soft deadline and
-    /// updates its `eligible_at`. A no-op if the artifact no longer matches
-    /// `old_eligible_at`.
+    /// updates its `eligible_at`. Drops stale queue rows when the artifact is missing
+    /// or no longer matches `old_eligible_at`, returning whether the artifact was
+    /// actually requeued.
     pub(crate) async fn requeue(
         &self,
         artifact: ArtifactId,
         old_eligible_at: u64,
         new_eligible_at: u64,
-    ) -> Result<(), MetadataError> {
+    ) -> Result<bool, MetadataError> {
         let database = Arc::clone(&self.database);
         blocking(move || {
             let artifacts = database.cf_handle(ARTIFACTS).ok_or_else(missing_cf)?;
             let eviction = database.cf_handle(EVICTION).ok_or_else(missing_cf)?;
             let key = artifact_key(artifact);
+            let mut batch = WriteBatch::default();
             let Some(bytes) = database.get_cf(&artifacts, key).map_err(store_error)? else {
-                return Ok(());
+                batch.delete_cf(&eviction, eviction_key(old_eligible_at, artifact));
+                database.write(batch).map_err(store_error)?;
+                return Ok(false);
             };
             let mut metadata: ArtifactMetadata = decode_record(&bytes)?;
             if metadata.eligible_at != old_eligible_at {
-                return Ok(());
+                batch.delete_cf(&eviction, eviction_key(old_eligible_at, artifact));
+                database.write(batch).map_err(store_error)?;
+                return Ok(false);
             }
-            let mut batch = WriteBatch::default();
             batch.delete_cf(&eviction, eviction_key(old_eligible_at, artifact));
             metadata.eligible_at = new_eligible_at;
             batch.put_cf(&eviction, eviction_key(new_eligible_at, artifact), b"");
             batch.put_cf(&artifacts, key, encode_record(&metadata)?);
-            database.write(batch).map_err(store_error)
+            database.write(batch).map_err(store_error)?;
+            Ok(true)
         })
         .await
     }

@@ -22,4 +22,7 @@ pub struct ArtifactMetadata {
     /// `content_len` for `Identity` bodies.
     pub stored_len: u64,
     pub encoding: StoredEncoding,
+    /// Whether this artifact has been fsynced on disk and synchronously committed
+    /// in RocksDB. A `Durable` upload that meets a `BestEffort` entry promotes it.
+    pub durable: bool,
 }

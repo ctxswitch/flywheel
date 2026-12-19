@@ -1,4 +1,7 @@
 pub(crate) mod http;
+pub(crate) mod negotiate;
+#[cfg(test)]
+mod negotiate_test;
 pub(crate) mod routes;
 
 use crate::telemetry::{PrefetchObservation, PrefetchOutcome, PrefetchRecorder};
@@ -127,7 +130,9 @@ pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// Applies the shared request-ID assignment/propagation and HTTP tracing stack to a
-/// router, parameterized only by the component's span builder.
+/// router, parameterized only by the component's span builder. Runs on `.layer(...)`
+/// so every request (including fallback forwarding and unmatched 404/405 responses)
+/// receives `x-request-id` and an `http_request` tracing span.
 pub(crate) fn with_http_tracing<S>(
     router: Router<S>,
     make_span: fn(&Request) -> tracing::Span,

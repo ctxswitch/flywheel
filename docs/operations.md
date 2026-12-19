@@ -1,7 +1,7 @@
 # Flywheel operations
 
 This guide covers deployment, configuration, capacity management, monitoring, recovery,
-and the optional routing agent. See [architecture.md](architecture.md) for storage and
+and the optional shard router. See [architecture.md](architecture.md) for storage and
 concurrency internals.
 
 ## Deployment contract
@@ -35,18 +35,18 @@ RUST_LOG=info flywheel serve \
   --data-dir /var/lib/flywheel
 ```
 
-The server and agent write structured JSON logs to stdout at `info` level by default.
+The server and router write structured JSON logs to stdout at `info` level by default.
 `RUST_LOG` overrides the filter. The standalone `cacheprog` binary's diagnostics are all at
 `debug` and go to stderr because stdout carries its protocol with the Go tool. Its
 per-session prefetch summary includes advertised, local, attempted, downloaded, and missed
 objects, bytes, duration, and peak download concurrency.
 
-At `debug`, every server and agent request emits one completion record with these stable
+At `debug`, every server and router request emits one completion record with these stable
 fields:
 
 | Field | Meaning |
 | --- | --- |
-| `component` | `server` or `agent` |
+| `component` | `server` or `router` |
 | `request_id` | Caller-provided `x-request-id`, or a generated ULID |
 | `method` | HTTP method |
 | `operation` | Cache operation or control endpoint |
@@ -54,7 +54,7 @@ fields:
 | `status` | Response status on the completion record |
 | `latency` | Time to response headers |
 
-The request ID is returned in the response. An agent preserves it while forwarding to the
+The request ID is returned in the response. A router preserves it while forwarding to the
 selected ring member, so both processes can be queried with the same value. Access logs do not
 include authorization headers, query strings, or response bodies. Server failures emit an
 additional `error`-level record. The default `info` level
@@ -63,7 +63,7 @@ without emitting records for every cache object.
 
 Pass `--debug` to enable debug events (and per-request completion logs on `flywheel`). For finer
 filtering, use `RUST_LOG=warn` to retain only failures, `RUST_LOG=flywheel=debug,tower_http=debug`
-for the server or agent, or `RUST_LOG=cacheprog=debug` for the helper. Collect stdout through the
+for the server or router, or `RUST_LOG=cacheprog=debug` for the helper. Collect stdout through the
 process supervisor or container runtime. Collect cacheprog's stderr separately when troubleshooting
 the helper.
 Flywheel does not rotate or retain log files.
@@ -115,7 +115,10 @@ largest expected upload reservation as well as RocksDB growth.
 | `--cargo-crate-upstream` | `FLYWHEEL_CARGO_CRATE_UPSTREAM` | `https://static.crates.io/crates/` |
 | `--proxy-revalidation-seconds` | `FLYWHEEL_PROXY_REVALIDATION_SECONDS` | 300 |
 | `--proxy-concurrency` | `FLYWHEEL_PROXY_CONCURRENCY` | 64 |
-| `--upstream-timeout-seconds` | `FLYWHEEL_UPSTREAM_TIMEOUT_SECONDS` | 30 |
+| `--upstream-connect-timeout-seconds` | `FLYWHEEL_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | 10 |
+| `--upstream-read-timeout-seconds` | `FLYWHEEL_UPSTREAM_READ_TIMEOUT_SECONDS` | 30 |
+| `--max-metadata-bytes` | `FLYWHEEL_MAX_METADATA_BYTES` | 64 MiB |
+| `--public-url` | `FLYWHEEL_PUBLIC_URL` | None (falls back to request `Host`) |
 | `--proxy-allowed-origin` | `FLYWHEEL_PROXY_ALLOWED_ORIGINS` | None |
 
 `--proxy-allowed-origin` is repeatable. The environment variable accepts a comma-separated
@@ -138,10 +141,9 @@ Readiness returns `503` if RocksDB health, artifact-root health, or free-space o
 fails. When free space cannot be observed, new reservations fail closed until a maintenance
 refresh succeeds.
 
-The server performs graceful shutdown on `SIGINT`: Axum stops accepting work, the
-maintenance worker stops, and one final maintenance pass runs. The current binary does not
-install a separate `SIGTERM` handler; termination by another signal relies on the normal
-crash-recovery guarantees at the next startup.
+The server performs graceful shutdown on `SIGINT` and (on Unix) `SIGTERM`: Axum stops
+accepting new connections, drains in-flight requests, and cancels the background
+maintenance worker before exiting cleanly.
 
 ## HTTP routes
 
@@ -182,8 +184,8 @@ simply runs cold.
 | `413 Payload Too Large` | Upload exceeded `max_upload_bytes` |
 | `429 Too Many Requests` | Foreground or package-upstream concurrency is exhausted |
 | `500 Internal Server Error` | Local storage or metadata operation failed |
-| `502 Bad Gateway` | Package upstream failed, or a routing-agent backend send failed |
-| `503 Service Unavailable` | Readiness failed, or the routing agent has no owner |
+| `502 Bad Gateway` | Package upstream failed, or a router backend send failed |
+| `503 Service Unavailable` | Readiness failed, or the router has no owner |
 | `507 Insufficient Storage` | Raw artifact or Bazel CAS capacity admission failed |
 
 Reference errors use a JSON body with `code` and `message` fields. Data and protocol routes
@@ -448,10 +450,12 @@ ordinary build-cache request its close-time manifest update uses — then warms 
 directory with parallel ordinary cache GETs bounded by `--prefetch-concurrency`, one per
 distinct output. Zero-size outputs are never downloaded: the helper synthesizes the one
 empty object locally and answers those actions without touching the network. A foreground
-Go request for an object the pool has queued or is downloading waits for that download
-instead of fetching the same bytes twice; if the download fails, the request falls back
-to its ordinary fetch. In a replicated deployment, point `--url` at a pod-local agent so
-the ring routes the manifest GET and each download to its owner.
+Go request for an object a prefetch worker is actively downloading waits for that download
+instead of fetching the same bytes twice (while overtaking queued-but-unstarted items so
+foreground builds are never head-of-line blocked); if the download fails, the request falls
+back to its ordinary fetch. In a replicated deployment, point `--url` at either the shared
+router Service or a pod-local router sidecar so the ring routes the manifest GET and each
+download to its owner.
 `--prefetch-concurrency 0` is the rollback switch: it disables the parallel downloads —
 the session then issues only the single manifest GET, which still powers local answers
 and the close-time manifest update. With `--debug`, the helper logs one
@@ -644,7 +648,7 @@ The chart at `charts/flywheel` deploys:
 
 - a StatefulSet with one retained PVC per shard;
 - a headless Service whose named port publishes ready shards through DNS SRV;
-- an optional shared agent Deployment and client-facing Service;
+- an optional shared router Deployment and client-facing Service;
 - default resource requests, restricted security contexts, startup and health probes,
   topology spreading, and PodDisruptionBudgets;
 - optional HPA, Ingress, ingress NetworkPolicies, and Prometheus ServiceMonitors.
@@ -673,7 +677,7 @@ shards:
     limits:
       memory: 8Gi
 
-agent:
+router:
   replicas: 3
 ```
 
@@ -709,7 +713,7 @@ implementations.
 
 Do not combine a Flywheel version update with a shard replica-count change. Update shards
 one at a time, wait for semantic readiness and DNS membership convergence, and observe
-agent forward failures, ejections, bypasses, and ring membership. Adding or removing a
+router forward failures, ejections, bypasses, and ring membership. Adding or removing a
 shard remaps keys without copying bodies, so a temporary drop in hit rate is expected.
 
 The chart defaults to retained PVCs. A Helm rollback is safe only when the older Flywheel
@@ -721,64 +725,65 @@ Increasing `shards.storage.size` does not by itself resize an existing StatefulS
 Confirm StorageClass expansion support, resize each retained PVC with an operator procedure,
 and verify filesystem growth before raising capacity watermarks.
 
-## Scaled routing agent
+## Scaled shard router
 
 ### Routing behavior
 
-`flywheel agent` discovers replicas from DNS SRV records and consistently hashes requests
+`flywheel router` discovers replicas from DNS SRV records and consistently hashes requests
 to one owner:
 
 ```text
-RUST_LOG=info flywheel agent \
+RUST_LOG=info flywheel router \
   --listen 0.0.0.0:9080 \
   --srv _flywheel._tcp.flywheel-shards.cache.svc.cluster.local
 ```
 
 | Flag | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--listen` | `FLYWHEEL_AGENT_LISTEN` | `127.0.0.1:9080` | Agent listen address |
-| `--srv` | `FLYWHEEL_AGENT_SRV` | Required | SRV name publishing ready replicas |
-| `--refresh-max` | `FLYWHEEL_AGENT_REFRESH_MAX` | 30 seconds | Maximum DNS refresh interval and retry backoff |
-| `--failure-limit` | `FLYWHEEL_AGENT_FAILURE_LIMIT` | 1 | Consecutive send failures before owner ejection |
-| `--retry-timeout` | `FLYWHEEL_AGENT_RETRY_TIMEOUT` | 30 seconds | Ejection duration before retry |
-| `--connect-timeout` | `FLYWHEEL_AGENT_CONNECT_TIMEOUT` | 5 seconds | Backend connection timeout |
-| `--deadline` | `FLYWHEEL_AGENT_DEADLINE` | 60 seconds | Maximum interval with no response bytes |
+| `--listen` | `FLYWHEEL_ROUTER_LISTEN` | `127.0.0.1:9080` | Router listen address |
+| `--srv` | `FLYWHEEL_ROUTER_SRV` | Required | SRV name publishing ready replicas |
+| `--refresh-max` | `FLYWHEEL_ROUTER_REFRESH_MAX` | 30 seconds | Maximum DNS refresh interval and retry backoff |
+| `--failure-limit` | `FLYWHEEL_ROUTER_FAILURE_LIMIT` | 1 | Consecutive send failures before owner ejection |
+| `--retry-timeout` | `FLYWHEEL_ROUTER_RETRY_TIMEOUT` | 30 seconds | Ejection duration before retry |
+| `--connect-timeout` | `FLYWHEEL_ROUTER_CONNECT_TIMEOUT` | 5 seconds | Backend connection timeout |
+| `--idle-read-timeout` | `FLYWHEEL_ROUTER_IDLE_READ_TIMEOUT` | 60 seconds | Maximum interval with no response bytes |
 
 Operational constraints:
 
-- The agent does not replicate data or replay a failed request against a new owner.
-- Build-cache reads fail open as `404` misses, and build-cache writes fail open as `200`
-  bypasses when no owner can serve them.
-- Other traffic returns `503` for an empty ring or `502` after an owner send failure.
-- `/health/ready` means the agent can enforce these response semantics. It remains `200`
+- The router does not replicate data or replay a failed request against a new owner.
+- Build-cache reads fail open as `404` misses, and best-effort build-cache writes (generic
+  HTTP and Bazel action cache) fail open as `200` bypasses when no owner can serve them.
+- Raw artifacts, Bazel CAS writes, references, and package traffic return `503` for an
+  empty ring or `502` after an owner send failure.
+- `/health/ready` means the router can enforce these response semantics. It remains `200`
   with an empty ring.
 
 Use `GET /status` to inspect the ring fingerprint, last DNS refresh, last discovery error,
 members, failure counts, retry times, and ejection state. `cacheprog` manifest discovery
 is ordinary build-cache traffic — a GET of the manifest key, routed to its ring owner like
 any other key — so it appears in the forwarding and prefetch counters, not on a dedicated
-route. Monitor these agent metrics:
+route. Monitor these router metrics:
 
 ```text
-flywheel_agent_requests_total
-flywheel_agent_forwarded_total
-flywheel_agent_forward_failures_total
-flywheel_agent_synthesized_misses_total
-flywheel_agent_synthesized_write_bypasses_total
-flywheel_agent_unavailable_total
-flywheel_agent_ejections_total
-flywheel_agent_prefetch_requests_total
-flywheel_agent_prefetch_hits_total
-flywheel_agent_prefetch_misses_total
-flywheel_agent_prefetch_unavailable_total
-flywheel_agent_prefetch_response_bytes_total
-flywheel_agent_prefetch_in_flight
-flywheel_agent_prefetch_completed_total
-flywheel_agent_prefetch_cancelled_total
-flywheel_agent_prefetch_transfer_duration_seconds
-flywheel_agent_forward_duration_seconds
-flywheel_agent_ring_members
-flywheel_agent_ring_ejected
+flywheel_router_requests_total
+flywheel_router_forwarded_total
+flywheel_router_forward_failures_total
+flywheel_router_synthesized_misses_total
+flywheel_router_synthesized_write_bypasses_total
+flywheel_router_unavailable_total
+flywheel_router_ejections_total
+flywheel_router_prefetch_requests_total
+flywheel_router_prefetch_hits_total
+flywheel_router_prefetch_misses_total
+flywheel_router_prefetch_unavailable_total
+flywheel_router_prefetch_response_bytes_total
+flywheel_router_prefetch_in_flight
+flywheel_router_prefetch_completed_total
+flywheel_router_prefetch_cancelled_total
+flywheel_router_prefetch_transfer_duration_seconds
+flywheel_router_forward_duration_seconds
+flywheel_router_ring_members
+flywheel_router_ring_ejected
 ```
 
 The `prefetch` metrics describe forwarded cache requests carrying the telemetry-only
@@ -795,36 +800,36 @@ Recommended dashboards and alerts for prefetch:
   `--prefetch-concurrency`; speculative traffic shares the same foreground budget on
   shards, so a too-high bound shows up as foreground `429`s and slower cache reads.
 
-On a DNS lookup failure, the agent retains the last good membership and retries with
+On a DNS lookup failure, the router retains the last good membership and retries with
 jittered backoff. An authoritative empty SRV answer replaces the ring with an empty one.
 
-### Shared agent Deployment
+### Shared router Deployment
 
-The chart enables a shared agent Deployment and ClusterIP Service by default. With release
+The chart enables a shared router Deployment and ClusterIP Service by default. With release
 name `flywheel` in Kubernetes namespace `cache`, clients use:
 
 ```text
 http://flywheel.cache.svc.cluster.local
 ```
 
-The agent Deployment discovers
+The router Deployment discovers
 `_flywheel._tcp.flywheel-shards.cache.svc.cluster.local`. It needs DNS access but does not
 use the Kubernetes API, so the chart does not grant RBAC or mount a service-account token.
-Multiple agents can serve the same Service because each canonicalizes the SRV targets and
-builds the same ring. During DNS convergence, different agents may briefly choose different
+Multiple routers can serve the same Service because each canonicalizes the SRV targets and
+builds the same ring. During DNS convergence, different routers may briefly choose different
 owners; this produces safe misses or duplicate cache copies, not shared-database
 corruption.
 
-### Pod-local agent sidecar
+### Pod-local router sidecar
 
-A pod-local agent removes the extra Service hop and gives each build Pod its own connection
-pools and ring view. It is still only a router: the current agent does not contain an L1
-artifact cache. `cacheprog` keeps its verified local objects in the build
-container's configured cache directory.
+A pod-local router removes the extra Service hop and gives each build Pod its own connection
+pools and ring view. It is still only a router: it does not contain an L1 artifact cache.
+`cacheprog` keeps its verified local objects in the build container's configured cache
+directory.
 
-The pod-local agent is the required topology for `cacheprog` prefetch against replicated
-shards: the manifest GET and every prefetch download are ordinary cache requests the
-agent routes to their ring owners. Without an agent in front of the ring, cacheprog only
+Both the shared router Service and a pod-local router sidecar support `cacheprog` prefetch
+against replicated shards: the manifest GET and every prefetch download are ordinary cache
+requests routed to their ring owners. Without a router in front of the ring, cacheprog only
 sees one replica's manifest and objects, and prefetch degrades to whatever that replica
 holds.
 
@@ -833,18 +838,18 @@ Install only the shards and headless discovery Service:
 ```text
 helm upgrade --install flywheel charts/flywheel \
   --namespace cache \
-  --set agent.enabled=false \
+  --set router.enabled=false \
   --set service.enabled=false
 ```
 
-Then add an agent to each build Pod. The following fragment uses Kubernetes native sidecar
+Then add a router to each build Pod. The following fragment uses Kubernetes native sidecar
 containers (`restartPolicy: Always` on an init container), which start before application
 containers and stop after them:
 
 ```yaml
 metadata:
   labels:
-    flywheel.ctxswitch.dev/agent: sidecar
+    flywheel.ctxswitch.dev/router: sidecar
 spec:
   automountServiceAccountToken: false
   initContainers:
@@ -864,45 +869,45 @@ spec:
       volumeMounts:
         - name: cacheprog-bin
           mountPath: /flywheel-bin
-    - name: flywheel-agent
+    - name: flywheel-router
       image: ctxsh/flywheel@sha256:<image-digest>
-      args: ["agent"]
+      args: ["router"]
       restartPolicy: Always
       env:
         - name: RUST_LOG
           value: info
-        - name: FLYWHEEL_AGENT_LISTEN
+        - name: FLYWHEEL_ROUTER_LISTEN
           value: 0.0.0.0:9080
-        - name: FLYWHEEL_AGENT_SRV
+        - name: FLYWHEEL_ROUTER_SRV
           value: _flywheel._tcp.flywheel-shards.cache.svc.cluster.local
-        - name: FLYWHEEL_AGENT_REFRESH_MAX
+        - name: FLYWHEEL_ROUTER_REFRESH_MAX
           value: "30"
-        - name: FLYWHEEL_AGENT_FAILURE_LIMIT
+        - name: FLYWHEEL_ROUTER_FAILURE_LIMIT
           value: "1"
-        - name: FLYWHEEL_AGENT_RETRY_TIMEOUT
+        - name: FLYWHEEL_ROUTER_RETRY_TIMEOUT
           value: "30"
-        - name: FLYWHEEL_AGENT_CONNECT_TIMEOUT
+        - name: FLYWHEEL_ROUTER_CONNECT_TIMEOUT
           value: "5"
-        - name: FLYWHEEL_AGENT_DEADLINE
+        - name: FLYWHEEL_ROUTER_IDLE_READ_TIMEOUT
           value: "60"
       ports:
-        - name: flywheel-agent
+        - name: flywheel-router
           containerPort: 9080
       startupProbe:
         httpGet:
           path: /health/live
-          port: flywheel-agent
+          port: flywheel-router
         periodSeconds: 2
         failureThreshold: 30
       readinessProbe:
         httpGet:
           path: /health/ready
-          port: flywheel-agent
+          port: flywheel-router
         periodSeconds: 5
       livenessProbe:
         httpGet:
           path: /health/live
-          port: flywheel-agent
+          port: flywheel-router
         periodSeconds: 10
       securityContext:
         runAsNonRoot: true
@@ -921,7 +926,7 @@ spec:
         limits:
           memory: 512Mi
       volumeMounts:
-        - name: agent-tmp
+        - name: router-tmp
           mountPath: /tmp
   containers:
     - name: build
@@ -942,7 +947,7 @@ spec:
         - name: cacheprog
           mountPath: /var/cache
   volumes:
-    - name: agent-tmp
+    - name: router-tmp
       emptyDir:
         sizeLimit: 64Mi
     - name: cacheprog-bin
@@ -956,17 +961,18 @@ spec:
 That `emptyDir` is the disposable option. To retain verified local objects across build
 Pods, replace only the `cacheprog` volume with the dedicated `hostPath` shown under
 [Persisting the local cache on a Kubernetes node](#persisting-the-local-cache-on-a-kubernetes-node)
-and keep the agent's `/tmp` volume ephemeral. Match `--cache-dir` to the build container's
-mount path; the agent container does not need access to the local object directory.
+and keep the router's `/tmp` volume ephemeral. Match `--cache-dir` to the build container's
+mount path; the router container does not need access to the local object directory.
 
 Native sidecars are stable in Kubernetes 1.33 and enabled by default as a beta feature from
-1.29. On clusters without the feature, place the same agent under `containers` and make the
-build entrypoint wait for `http://127.0.0.1:9080/health/live` before starting Go. The agent
+1.29. On clusters without the feature, place the same router under `containers` and make the
+build entrypoint wait for `http://127.0.0.1:9080/health/live` before starting Go. The router
 binds `0.0.0.0` in the example so kubelet HTTP probes can reach it; do not create a Service
 for the sidecar, and use a workload NetworkPolicy when other Pods must not reach the port.
 
 If the chart's ingress NetworkPolicy is enabled, its default shard rule admits only the
-chart-managed shared agents. Authorize labeled sidecars explicitly:
+chart-managed shared routers. Authorize labeled sidecars (and Prometheus scrapers when
+`monitoring.serviceMonitor.enabled` is true) explicitly:
 
 ```yaml
 networkPolicy:
@@ -975,7 +981,7 @@ networkPolicy:
     additionalIngress:
       - podSelector:
           matchLabels:
-            flywheel.ctxswitch.dev/agent: sidecar
+            flywheel.ctxswitch.dev/router: sidecar
 ```
 
 A `podSelector` alone selects sidecars in the Flywheel Kubernetes namespace. For build Pods
@@ -983,7 +989,7 @@ in another namespace, combine a `namespaceSelector` with the `podSelector`. Egre
 must allow the sidecar to query cluster DNS and connect to shard port `8080`.
 
 Point every client in the Pod at `127.0.0.1:9080`. Its readiness endpoint remains `200`
-with an empty ring, so inspect `/status` or `flywheel_agent_ring_members` when a
+with an empty ring, so inspect `/status` or `flywheel_router_ring_members` when a
 deployment requires warm shards before starting work.
 
 ## Troubleshooting

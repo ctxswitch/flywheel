@@ -3,27 +3,31 @@ use flywheel::cli::{Cli, Command};
 use std::path::Path;
 
 #[test]
-fn exposes_agent_command() {
-    let agent = Cli::try_parse_from([
+fn exposes_router_command() {
+    let router = Cli::try_parse_from([
         "flywheel",
-        "agent",
+        "router",
         "--srv",
         "_flywheel._tcp.flywheel-shards.cache.svc.cluster.local",
     ])
-    .expect("agent command parses");
-    let Command::Agent(arguments) = agent.command else {
-        panic!("expected the agent command");
+    .expect("router command parses");
+    let Command::Router(arguments) = router.command else {
+        panic!("expected the router command");
     };
     assert_eq!(arguments.listen.to_string(), "127.0.0.1:9080");
     assert_eq!(arguments.refresh_max, 30);
     assert_eq!(arguments.failure_limit, 1);
     assert_eq!(arguments.retry_timeout, 30);
     assert_eq!(arguments.connect_timeout, 5);
-    assert_eq!(arguments.deadline, 60);
+    assert_eq!(arguments.idle_read_timeout, 60);
 
     assert!(
-        Cli::try_parse_from(["flywheel", "agent"]).is_err(),
+        Cli::try_parse_from(["flywheel", "router"]).is_err(),
         "the SRV name is required"
+    );
+    assert!(
+        Cli::try_parse_from(["flywheel", "agent", "--srv", "shards"]).is_err(),
+        "agent subcommand was renamed to router"
     );
 }
 
@@ -81,8 +85,14 @@ fn serve_arguments_map_onto_the_configuration() {
         "22",
         "--proxy-concurrency",
         "23",
-        "--upstream-timeout-seconds",
+        "--upstream-connect-timeout-seconds",
         "24",
+        "--upstream-read-timeout-seconds",
+        "25",
+        "--max-metadata-bytes",
+        "26",
+        "--public-url",
+        "https://cache.example",
         "--go-upstream",
         "https://go.example/",
         "--python-upstream",
@@ -117,7 +127,10 @@ fn serve_arguments_map_onto_the_configuration() {
     assert_eq!(config.orphan_scan_limit, 21);
     assert_eq!(config.proxy_revalidation_seconds, 22);
     assert_eq!(config.proxy_concurrency, 23);
-    assert_eq!(config.upstream_timeout_seconds, 24);
+    assert_eq!(config.upstream_connect_timeout_seconds, 24);
+    assert_eq!(config.upstream_read_timeout_seconds, 25);
+    assert_eq!(config.max_metadata_bytes, 26);
+    assert_eq!(config.public_url.as_deref(), Some("https://cache.example"));
     assert_eq!(config.go_upstream, "https://go.example/");
     assert_eq!(config.python_upstream, "https://python.example/");
     assert_eq!(config.npm_upstream, "https://npm.example/");

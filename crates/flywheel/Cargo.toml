@@ -45,8 +45,8 @@ tempfile.workspace = true
 
 # Integration tests in tests/integration/
 [[test]]
-name = "integration_agent"
-path = "tests/integration/agent.rs"
+name = "integration_router"
+path = "tests/integration/router.rs"
 
 [[test]]
 name = "integration_build_cache"

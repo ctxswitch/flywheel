@@ -30,7 +30,7 @@ impl RouteClass {
 
 /// The canonical semantic identity and degradation class derived from a data route
 /// path. Shared by server request spans (`transport/http`) and consistent-hash
-/// placement (`agent`) so the two can never drift.
+/// placement (`router`) so the two can never drift.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct RouteIdentity<'a> {
     pub kind: &'a str,
@@ -68,10 +68,14 @@ pub(crate) fn classify_route<'a>(method: &Method, path: &'a str) -> Option<Route
         }
         _ => return None,
     };
+    let is_bazel_cas = matches!(segments.as_slice(), ["build-cache", "bazel", "cas", _]);
     let class = if segments.first() == Some(&"build-cache") {
         match *method {
             Method::GET | Method::HEAD => RouteClass::BuildCacheRead,
-            Method::PUT | Method::POST => RouteClass::BuildCacheWrite,
+            // Bazel CAS writes are durable on shards and must not silently bypass
+            // when a shard is unavailable, or Bazel may publish an ActionCache
+            // entry pointing at a missing CAS blob.
+            Method::PUT | Method::POST if !is_bazel_cas => RouteClass::BuildCacheWrite,
             _ => RouteClass::Passthrough,
         }
     } else {

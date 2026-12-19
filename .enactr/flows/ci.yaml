@@ -47,6 +47,21 @@ actions:
           rustup component add clippy
           cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - label: Helm chart
+        key: helm
+        uses: alpine/helm:3.17.3
+        command: |
+          set -eu
+          helm lint charts/flywheel
+          helm template flywheel charts/flywheel --kube-version 1.32.0 >/dev/null
+          helm template flywheel charts/flywheel --kube-version 1.32.0 \
+            --set router.enabled=false \
+            --set service.enabled=false >/dev/null
+          helm template flywheel charts/flywheel --kube-version 1.32.0 \
+            --set networkPolicy.enabled=true \
+            --set monitoring.serviceMonitor.enabled=true \
+            --set shards.config.publicUrl=https://cache.example.com >/dev/null
+
   - group: Tests
     actions:
       - label: Test

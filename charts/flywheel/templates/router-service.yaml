@@ -1,4 +1,4 @@
-{{- if and .Values.agent.enabled .Values.service.enabled }}
+{{- if and .Values.router.enabled .Values.service.enabled }}
 # Shared client entry point. Its selector cannot match shard Pods, so forwarding
 # always reaches a direct address from the headless discovery Service.
 apiVersion: v1
@@ -6,7 +6,7 @@ kind: Service
 metadata:
   name: {{ include "flywheel.fullname" . }}
   labels:
-    {{- $labels := include "flywheel.agentLabels" . | fromYaml }}
+    {{- $labels := include "flywheel.routerLabels" . | fromYaml }}
     {{- toYaml (merge $labels .Values.service.labels) | nindent 4 }}
   {{- with (mergeOverwrite (dict) .Values.commonAnnotations .Values.service.annotations) }}
   annotations:
@@ -40,11 +40,11 @@ spec:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   selector:
-    {{- include "flywheel.agentSelector" . | nindent 4 }}
+    {{- include "flywheel.routerSelector" . | nindent 4 }}
   ports:
     - name: http
       protocol: TCP
       appProtocol: http
       port: {{ .Values.service.port }}
-      targetPort: agent
+      targetPort: router
 {{- end }}

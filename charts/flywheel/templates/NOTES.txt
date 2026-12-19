@@ -2,8 +2,8 @@ Flywheel shards are discovering through:
 
   {{ include "flywheel.srvName" . }}
 
-{{- if and .Values.agent.enabled .Values.service.enabled }}
-The shared agent endpoint inside this Kubernetes namespace is:
+{{- if and .Values.router.enabled .Values.service.enabled }}
+The shared router endpoint inside this Kubernetes namespace is:
 
   http://{{ include "flywheel.fullname" . }}:{{ .Values.service.port }}
 
@@ -11,13 +11,13 @@ Configure Go's cache helper with:
 
   GOCACHEPROG='cacheprog --url http://{{ include "flywheel.fullname" . }}:{{ .Values.service.port }}/build-cache/http/'
 {{- else }}
-The shared agent Deployment and Service are disabled. Add `flywheel agent` to each
+The shared router Deployment and Service are disabled. Add `flywheel router` to each
 client Pod with:
 
-  FLYWHEEL_AGENT_LISTEN=127.0.0.1:{{ .Values.agent.port }}
-  FLYWHEEL_AGENT_SRV={{ include "flywheel.srvName" . }}
+  FLYWHEEL_ROUTER_LISTEN=127.0.0.1:{{ .Values.router.port }}
+  FLYWHEEL_ROUTER_SRV={{ include "flywheel.srvName" . }}
 
-Then direct cache traffic to http://127.0.0.1:{{ .Values.agent.port }}.
+Then direct cache traffic to http://127.0.0.1:{{ .Values.router.port }}.
 {{- end }}
 
 Operational constraints:
@@ -25,8 +25,13 @@ Operational constraints:
   * Each shard owns independent local data; the chart does not replicate it.
   * Scaling or replacing shards remaps keys and temporarily lowers hit rate.
   * PodDisruptionBudgets limit voluntary concurrency but do not make cache data durable.
-  * cacheprog prefetch against replicated shards requires a pod-local agent
-    sidecar: the session-manifest GET and the parallel prefetch downloads are
-    ordinary cache requests it routes to their owning shards.
+  * cacheprog prefetch works through either the shared router Service or a
+    pod-local router sidecar: the session-manifest GET and parallel prefetch
+    downloads are ordinary cache requests routed to their owning shards.
+{{- if and .Values.networkPolicy.enabled .Values.monitoring.serviceMonitor.enabled }}
+  * Both networkPolicy and serviceMonitor are enabled: ensure your Prometheus
+    scraper pods are allowed in networkPolicy.shards.additionalIngress so shard
+    /metrics scrapes are not blocked.
+{{- end }}
 
 See docs/operations.md and charts/flywheel/README.md before production rollout.

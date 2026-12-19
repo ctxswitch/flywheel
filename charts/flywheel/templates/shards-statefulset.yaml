@@ -105,8 +105,16 @@ spec:
               value: {{ .Values.shards.config.proxyRevalidationSeconds | quote }}
             - name: FLYWHEEL_PROXY_CONCURRENCY
               value: {{ .Values.shards.config.proxyConcurrency | quote }}
-            - name: FLYWHEEL_UPSTREAM_TIMEOUT_SECONDS
-              value: {{ .Values.shards.config.upstreamTimeoutSeconds | quote }}
+            - name: FLYWHEEL_UPSTREAM_CONNECT_TIMEOUT_SECONDS
+              value: {{ .Values.shards.config.upstreamConnectTimeoutSeconds | quote }}
+            - name: FLYWHEEL_UPSTREAM_READ_TIMEOUT_SECONDS
+              value: {{ .Values.shards.config.upstreamReadTimeoutSeconds | quote }}
+            - name: FLYWHEEL_MAX_METADATA_BYTES
+              value: {{ .Values.shards.config.maxMetadataBytes | quote }}
+            {{- with .Values.shards.config.publicUrl }}
+            - name: FLYWHEEL_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.shards.config.proxyAllowedOrigins }}
             - name: FLYWHEEL_PROXY_ALLOWED_ORIGINS
               value: {{ join "," . | quote }}

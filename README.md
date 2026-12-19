@@ -26,7 +26,7 @@ No external database or object store is required.
 - Generic build-cache, Bazel action-cache, and package-proxy entries are best effort.
 - Flywheel serves plain, unauthenticated HTTP; TLS termination and access control belong
   at the deployment network boundary.
-- The optional routing agent distributes traffic across independent shards.
+- The optional shard router (`flywheel router`) distributes traffic across independent shards.
 
 Flywheel is a cache, not a system of record. Every client must be able to regenerate or
 refetch missing data.
@@ -48,8 +48,8 @@ mkdir -p /tmp/flywheel-data
 ./target/debug/flywheel serve --data-dir /tmp/flywheel-data
 ```
 
-The default listener is `127.0.0.1:8080`. `SIGINT` performs a graceful shutdown. Reusing
-the data directory preserves cached data between runs.
+The default listener is `127.0.0.1:8080`. `SIGINT` and `SIGTERM` perform a graceful
+shutdown. Reusing the data directory preserves cached data between runs.
 
 ### Verify the cache
 
@@ -77,8 +77,9 @@ go build ./...
 `cacheprog` maintains a verified local object cache and supports session-based prefetching:
 it fetches the session manifest with one plain cache GET of its derived key and warms its
 local cache with bounded parallel cache GETs, one per distinct output. Against replicated
-shards, prefetch requires a pod-local `flywheel agent` sidecar, which routes the manifest
-GET and each download to the shard that owns it.
+shards, point `--url` at either the shared `flywheel router` Service or a pod-local
+`flywheel router` sidecar, which routes the manifest GET and each download to the shard
+that owns it.
 Use `--ephemeral-cache` to prevent reuse by later processes. Persistent local directories
 and Kubernetes `hostPath` mounts are documented in the
 [cacheprog operations guide](docs/operations.md#go-build-cache-with-cacheprog).
@@ -119,7 +120,7 @@ Fallback behavior and protocol-specific configuration are covered in the
 ## Kubernetes
 
 The Helm chart deploys persistent shards, a headless discovery Service, and an optional
-shared routing-agent tier.
+shared router tier.
 
 ```text
 helm upgrade --install flywheel charts/flywheel \
@@ -141,11 +142,11 @@ watermarks against each shard volume.
 
 | Topology | Routing |
 | --- | --- |
-| Shared agent | Agent Deployment and ClusterIP Service managed by the chart |
-| Pod-local agent | Agent sidecar in each build Pod; chart manages shards and discovery |
+| Shared router | Router Deployment and ClusterIP Service managed by the chart |
+| Pod-local router | Router sidecar in each build Pod; chart manages shards and discovery |
 
 Deployment values and rollout constraints are documented in the [Helm chart guide](charts/flywheel/README.md).
-The complete sidecar manifest is in the [sidecar runbook](docs/operations.md#pod-local-agent-sidecar).
+The complete sidecar manifest is in the [sidecar runbook](docs/operations.md#pod-local-router-sidecar).
 
 ## Development
 

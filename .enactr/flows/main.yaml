@@ -85,7 +85,11 @@ actions:
             x86_64|amd64) codecov_platform=linux ;;
             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
           esac
-          curl -fsSL -o codecov "https://cli.codecov.io/latest/${codecov_platform}/codecov"
+          codecov_version="v10.4.0"
+          codecov_base="https://cli.codecov.io/${codecov_version}/${codecov_platform}"
+          curl -fsSL -o codecov "${codecov_base}/codecov"
+          curl -fsSL -o codecov.SHA256SUM "${codecov_base}/codecov.SHA256SUM"
+          sha256sum --check codecov.SHA256SUM
           chmod +x codecov
           ./codecov --verbose upload-process \
             --disable-search \

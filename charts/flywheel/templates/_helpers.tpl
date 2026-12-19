@@ -46,9 +46,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: shard
 {{- end -}}
 
-{{- define "flywheel.agentSelector" -}}
+{{- define "flywheel.routerSelector" -}}
 {{ include "flywheel.selectorLabels" . }}
-app.kubernetes.io/component: agent
+app.kubernetes.io/component: router
 {{- end -}}
 
 {{- define "flywheel.shardLabels" -}}
@@ -57,9 +57,9 @@ app.kubernetes.io/component: agent
 {{- toYaml $labels -}}
 {{- end -}}
 
-{{- define "flywheel.agentLabels" -}}
+{{- define "flywheel.routerLabels" -}}
 {{- $labels := include "flywheel.labels" . | fromYaml -}}
-{{- $_ := set $labels "app.kubernetes.io/component" "agent" -}}
+{{- $_ := set $labels "app.kubernetes.io/component" "router" -}}
 {{- toYaml $labels -}}
 {{- end -}}
 
@@ -68,9 +68,9 @@ app.kubernetes.io/component: agent
 {{- toYaml (merge $labels .Values.shards.podLabels) -}}
 {{- end -}}
 
-{{- define "flywheel.agentPodLabels" -}}
-{{- $labels := include "flywheel.agentLabels" . | fromYaml -}}
-{{- toYaml (merge $labels .Values.agent.podLabels) -}}
+{{- define "flywheel.routerPodLabels" -}}
+{{- $labels := include "flywheel.routerLabels" . | fromYaml -}}
+{{- toYaml (merge $labels .Values.router.podLabels) -}}
 {{- end -}}
 
 {{/*
@@ -81,16 +81,16 @@ the 63-character DNS-label limit.
 {{- printf "%s-shards" (include "flywheel.fullname" . | trunc 56 | trimSuffix "-") -}}
 {{- end -}}
 
-{{- define "flywheel.agentName" -}}
-{{- printf "%s-agent" (include "flywheel.fullname" . | trunc 57 | trimSuffix "-") -}}
+{{- define "flywheel.routerName" -}}
+{{- printf "%s-router" (include "flywheel.fullname" . | trunc 56 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "flywheel.shardPdbName" -}}
 {{- printf "%s-shard-pdb" (include "flywheel.fullname" . | trunc 53 | trimSuffix "-") -}}
 {{- end -}}
 
-{{- define "flywheel.agentPdbName" -}}
-{{- printf "%s-agent-pdb" (include "flywheel.fullname" . | trunc 53 | trimSuffix "-") -}}
+{{- define "flywheel.routerPdbName" -}}
+{{- printf "%s-router-pdb" (include "flywheel.fullname" . | trunc 52 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "flywheel.serviceAccountName" -}}
@@ -111,20 +111,20 @@ the 63-character DNS-label limit.
 {{- end -}}
 
 {{- define "flywheel.validateValues" -}}
-{{- if and .Values.service.enabled (not .Values.agent.enabled) -}}
-{{- fail "service.enabled requires agent.enabled; disable the shared Service for sidecar-only installations" -}}
+{{- if and .Values.service.enabled (not .Values.router.enabled) -}}
+{{- fail "service.enabled requires router.enabled; disable the shared Service for sidecar-only installations" -}}
 {{- end -}}
 {{- if and .Values.ingress.enabled (not .Values.service.enabled) -}}
 {{- fail "ingress.enabled requires service.enabled" -}}
 {{- end -}}
-{{- if and .Values.agent.autoscaling.enabled (not .Values.agent.enabled) -}}
-{{- fail "agent.autoscaling.enabled requires agent.enabled" -}}
+{{- if and .Values.router.autoscaling.enabled (not .Values.router.enabled) -}}
+{{- fail "router.autoscaling.enabled requires router.enabled" -}}
 {{- end -}}
-{{- if and .Values.agent.autoscaling.enabled (gt (int .Values.agent.autoscaling.minReplicas) (int .Values.agent.autoscaling.maxReplicas)) -}}
-{{- fail "agent.autoscaling.maxReplicas must be at least minReplicas" -}}
+{{- if and .Values.router.autoscaling.enabled (gt (int .Values.router.autoscaling.minReplicas) (int .Values.router.autoscaling.maxReplicas)) -}}
+{{- fail "router.autoscaling.maxReplicas must be at least minReplicas" -}}
 {{- end -}}
-{{- if and .Values.agent.autoscaling.enabled (eq .Values.agent.autoscaling.targetCPUUtilizationPercentage nil) (eq .Values.agent.autoscaling.targetMemoryUtilizationPercentage nil) -}}
-{{- fail "agent autoscaling requires a CPU or memory utilization target" -}}
+{{- if and .Values.router.autoscaling.enabled (eq .Values.router.autoscaling.targetCPUUtilizationPercentage nil) (eq .Values.router.autoscaling.targetMemoryUtilizationPercentage nil) -}}
+{{- fail "router autoscaling requires a CPU or memory utilization target" -}}
 {{- end -}}
 {{- if lt (int64 .Values.shards.config.highWatermarkBytes) (int64 .Values.shards.config.lowWatermarkBytes) -}}
 {{- fail "shards.config.highWatermarkBytes must be at least lowWatermarkBytes" -}}
@@ -135,13 +135,13 @@ the 63-character DNS-label limit.
 {{- if and .Values.shards.podDisruptionBudget.enabled (eq .Values.shards.podDisruptionBudget.minAvailable nil) (eq .Values.shards.podDisruptionBudget.maxUnavailable nil) -}}
 {{- fail "shards.podDisruptionBudget requires minAvailable or maxUnavailable" -}}
 {{- end -}}
-{{- if and (ne .Values.agent.podDisruptionBudget.minAvailable nil) (ne .Values.agent.podDisruptionBudget.maxUnavailable nil) -}}
-{{- fail "set only one of agent.podDisruptionBudget.minAvailable or maxUnavailable" -}}
+{{- if and (ne .Values.router.podDisruptionBudget.minAvailable nil) (ne .Values.router.podDisruptionBudget.maxUnavailable nil) -}}
+{{- fail "set only one of router.podDisruptionBudget.minAvailable or maxUnavailable" -}}
 {{- end -}}
-{{- if and .Values.agent.enabled .Values.agent.podDisruptionBudget.enabled (eq .Values.agent.podDisruptionBudget.minAvailable nil) (eq .Values.agent.podDisruptionBudget.maxUnavailable nil) -}}
-{{- fail "agent.podDisruptionBudget requires minAvailable or maxUnavailable" -}}
+{{- if and .Values.router.enabled .Values.router.podDisruptionBudget.enabled (eq .Values.router.podDisruptionBudget.minAvailable nil) (eq .Values.router.podDisruptionBudget.maxUnavailable nil) -}}
+{{- fail "router.podDisruptionBudget requires minAvailable or maxUnavailable" -}}
 {{- end -}}
-{{- if and .Values.networkPolicy.enabled (not .Values.agent.enabled) (empty .Values.networkPolicy.shards.additionalIngress) -}}
+{{- if and .Values.networkPolicy.enabled (not .Values.router.enabled) (empty .Values.networkPolicy.shards.additionalIngress) -}}
 {{- fail "sidecar-only networkPolicy requires networkPolicy.shards.additionalIngress sources" -}}
 {{- end -}}
 {{- end -}}

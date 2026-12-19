@@ -3,7 +3,7 @@ use crate::{
     artifact::{ArtifactId, Digest, StoredEncoding},
     storage::metadata::Durability,
 };
-use async_compression::tokio::write::ZstdEncoder;
+use async_compression::{Level, tokio::write::ZstdEncoder};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use sha2::{Digest as _, Sha256};
@@ -27,6 +27,12 @@ pub struct StagedArtifact {
     reservation: Reservation,
 }
 
+impl StagedArtifact {
+    pub(crate) async fn discard(self) {
+        self.reservation.discard().await;
+    }
+}
+
 /// Whether staging installed a new body or found the content-addressed body already
 /// present. The reservation is released for `Existing` and committed for `Created`.
 pub enum FilePublication {
@@ -46,7 +52,11 @@ impl StageWriter {
     fn new(file: tokio::fs::File, encoding: StoredEncoding) -> Self {
         match encoding {
             StoredEncoding::Identity => Self::Identity(file),
-            StoredEncoding::Zstd => Self::Zstd(ZstdEncoder::new(file)),
+            StoredEncoding::Zstd => {
+                // Level 1 keeps CPU cost low on async worker threads while preserving
+                // almost all compression ratio on build outputs.
+                Self::Zstd(ZstdEncoder::with_quality(file, Level::Precise(1)))
+            }
         }
     }
 
@@ -104,12 +114,13 @@ impl ArtifactFiles {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
     {
+        if content_length.is_some_and(|length| length > max_bytes) {
+            return Err(LocalError::TooLarge);
+        }
         let mut reservation = Reservation::new(reserver);
         // Reserve a known length up front so an immediate bypass decision is possible;
         // unknown lengths reserve one extent and extend as the body streams in.
-        let initial = content_length
-            .map(|length| length.min(max_bytes))
-            .unwrap_or(self.reservation_extent);
+        let initial = content_length.unwrap_or(self.reservation_extent);
         if !reservation.reserve(initial) {
             // The stream has not been polled yet, so hand it back untouched: the caller
             // can stream the body onward (the proxy passes it straight to the client)
@@ -217,22 +228,36 @@ impl ArtifactFiles {
         ))
     }
 
-    /// Renames the completed body into its final digest path and returns the still-held
-    /// reservation so the caller can commit it once metadata is written.
+    /// Renames the completed body into its encoding-scoped final path and returns the
+    /// still-held reservation so the caller can commit it once metadata is written.
+    ///
+    /// When `overwrite_existing` is true (e.g., no metadata row exists so any file on
+    /// disk is an orphan, or a durable upload is promoting a best-effort entry), the
+    /// atomic rename replaces any file at that path rather than trusting it.
     pub async fn publish(
         &self,
         artifact: ArtifactId,
         staged: StagedArtifact,
         durability: Durability,
+        overwrite_existing: bool,
     ) -> Result<FilePublication, LocalError> {
         let StagedArtifact {
             path: staged_path,
             digest,
+            encoding,
             mut reservation,
             ..
         } = staged;
         let created = match self
-            .publish_reserved(artifact, &staged_path, digest, &mut reservation, durability)
+            .publish_reserved(
+                artifact,
+                encoding,
+                &staged_path,
+                digest,
+                &mut reservation,
+                durability,
+                overwrite_existing,
+            )
             .await
         {
             Ok(created) => created,
@@ -251,28 +276,33 @@ impl ArtifactFiles {
     /// Performs the fallible pre-publication and rename work, leaving one awaited
     /// discard site in `publish` for every ordinary failure. Returns whether this call
     /// installed the body, as opposed to finding it already published.
+    #[allow(clippy::too_many_arguments)]
     async fn publish_reserved(
         &self,
         artifact: ArtifactId,
+        encoding: StoredEncoding,
         staged_path: &Path,
         digest: Digest,
         reservation: &mut Reservation,
         durability: Durability,
+        overwrite_existing: bool,
     ) -> Result<bool, LocalError> {
         if digest != artifact.digest() {
             return Err(LocalError::DigestMismatch);
         }
-        let final_path = self.path(artifact);
+        let final_path = self.path(artifact, encoding);
         let parent = final_path.parent().expect("artifact path has a parent");
         tokio::fs::create_dir_all(parent).await?;
-        if tokio::fs::try_exists(&final_path).await? {
+        if !overwrite_existing && tokio::fs::try_exists(&final_path).await? {
             tokio::fs::remove_file(staged_path).await?;
             reservation.mark_vacant();
             return Ok(false);
         }
         match tokio::fs::rename(staged_path, &final_path).await {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(error)
+                if !overwrite_existing && error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
                 tokio::fs::remove_file(staged_path).await?;
                 reservation.mark_vacant();
                 return Ok(false);
@@ -303,22 +333,36 @@ impl ArtifactFiles {
     pub(crate) async fn open_body(
         &self,
         artifact: ArtifactId,
+        encoding: StoredEncoding,
     ) -> Result<Option<tokio::fs::File>, LocalError> {
-        match tokio::fs::File::open(self.path(artifact)).await {
+        match tokio::fs::File::open(self.path(artifact, encoding)).await {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(LocalError::Io(error)),
         }
     }
 
-    fn path(&self, artifact: ArtifactId) -> PathBuf {
+    pub(crate) async fn exists(
+        &self,
+        artifact: ArtifactId,
+        encoding: StoredEncoding,
+    ) -> Result<bool, LocalError> {
+        Ok(tokio::fs::try_exists(self.path(artifact, encoding)).await?)
+    }
+
+    fn path(&self, artifact: ArtifactId, encoding: StoredEncoding) -> PathBuf {
         let digest = artifact.digest().to_string();
-        // Two-level sharding keeps any single directory manageable at high cardinality.
+        let filename = match encoding {
+            StoredEncoding::Identity => digest.clone(),
+            StoredEncoding::Zstd => format!("{digest}.zst"),
+        };
+        // Two-level sharding keeps any single directory manageable at high cardinality,
+        // while encoding-scoped filenames prevent cross-route encoding collisions.
         self.root
             .join("sha256")
             .join(&digest[0..2])
             .join(&digest[2..4])
-            .join(digest)
+            .join(filename)
     }
 
     pub async fn health(&self) -> Result<(), LocalError> {
@@ -331,8 +375,12 @@ impl ArtifactFiles {
         Ok(())
     }
 
-    pub async fn remove(&self, artifact: ArtifactId) -> Result<(), LocalError> {
-        match tokio::fs::remove_file(self.path(artifact)).await {
+    pub async fn remove(
+        &self,
+        artifact: ArtifactId,
+        encoding: StoredEncoding,
+    ) -> Result<(), LocalError> {
+        match tokio::fs::remove_file(self.path(artifact, encoding)).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -354,10 +402,13 @@ impl ArtifactFiles {
         Ok(())
     }
 
-    /// Walks up to `limit` final artifact files, returning their identities so recovery
-    /// can point-read each against metadata. Bounded so it never enumerates the whole
-    /// catalog; callers self-heal what they find.
-    pub async fn orphan_scan(&self, limit: usize) -> Result<Vec<ArtifactId>, LocalError> {
+    /// Walks up to `limit` final artifact files, returning their identities and on-disk
+    /// encodings so recovery can point-read each against metadata. Bounded so it never
+    /// enumerates the whole catalog; callers self-heal what they find.
+    pub async fn orphan_scan(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(ArtifactId, StoredEncoding)>, LocalError> {
         let mut found = Vec::new();
         let sha256_dir = self.root.join("sha256");
         let mut prefixes = match tokio::fs::read_dir(&sha256_dir).await {
@@ -388,10 +439,14 @@ impl ArtifactFiles {
                     if !file.file_type().await?.is_file() {
                         continue;
                     }
-                    let digest = file.file_name();
-                    let digest = digest.to_string_lossy();
-                    if let Ok(artifact) = ArtifactId::parse("sha256", &digest) {
-                        found.push(artifact);
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    let (digest, encoding) = match name.strip_suffix(".zst") {
+                        Some(digest) => (digest, StoredEncoding::Zstd),
+                        None => (name.as_ref(), StoredEncoding::Identity),
+                    };
+                    if let Ok(artifact) = ArtifactId::parse("sha256", digest) {
+                        found.push((artifact, encoding));
                     }
                 }
             }

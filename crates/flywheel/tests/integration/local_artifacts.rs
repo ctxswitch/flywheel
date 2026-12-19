@@ -708,3 +708,67 @@ async fn fresh_store_uses_flat_keys_and_record_schema_one() {
     }
     assert!(directory.path().join("artifacts/sha256").is_dir());
 }
+
+#[tokio::test]
+async fn metrics_record_matched_routes_normalize_methods_and_export_live_space() {
+    let directory = TempDir::new().unwrap();
+    let app = Flywheel::open(Config::new(directory.path()))
+        .await
+        .unwrap()
+        .router();
+
+    let missing_digest = digest(b"absent");
+    let response = call(
+        app.clone(),
+        Request::get(format!("/artifacts/sha256/{missing_digest}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // An arbitrary HTTP/1.1 extension method must collapse to OTHER rather than
+    // creating unbounded Prometheus series.
+    let custom_method = axum::http::Method::from_bytes(b"PROPFIND").unwrap();
+    let custom = call(
+        app.clone(),
+        Request::builder()
+            .method(custom_method)
+            .uri("/unknown/path")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(custom.status(), StatusCode::NOT_FOUND);
+
+    let metrics_response = call(app, Request::get("/metrics").body(Body::empty()).unwrap()).await;
+    assert_eq!(metrics_response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(metrics_response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(
+        body.contains(
+            r#"flywheel_http_request_duration_seconds_count{method="GET",route="/artifacts/{algorithm}/{digest}",status="404"} 1"#
+        ),
+        "expected matched route label in metrics:\n{body}"
+    );
+    assert!(
+        body.contains(
+            r#"flywheel_http_request_duration_seconds_count{method="OTHER",route="unmatched",status="404"} 1"#
+        ),
+        "expected normalized OTHER method label in metrics:\n{body}"
+    );
+    assert!(
+        !body.contains("PROPFIND"),
+        "extension method must not leak into Prometheus labels"
+    );
+    assert!(
+        !body.contains("flywheel_free_observed_bytes 0\n"),
+        "free space gauge should be populated immediately at startup:\n{body}"
+    );
+}

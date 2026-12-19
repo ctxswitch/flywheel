@@ -13,9 +13,12 @@ pub(super) fn rewrite_python_html(
     is_project_page: bool,
     bytes: &[u8],
     allowed: &HashSet<Origin>,
+    public_prefix: &str,
 ) -> Result<Bytes, ProxyError> {
     let html = std::str::from_utf8(bytes)
         .map_err(|_| ProxyError::Malformed("Python simple response is not UTF-8".to_owned()))?;
+    let files_prefix = format!("{public_prefix}{PYTHON_FILES_PREFIX}");
+    let simple_prefix = format!("{public_prefix}{PYTHON_SIMPLE_PREFIX}");
     let settings =
         RewriteStrSettings::new().append_element_content_handler(element!("a[href]", |element| {
             if let Some(href) = element.get_attribute("href")
@@ -24,16 +27,13 @@ pub(super) fn rewrite_python_html(
                 let routed = if is_project_page {
                     allowed
                         .contains(&url.origin())
-                        .then(|| routed_download_url(PYTHON_FILES_PREFIX, url))
+                        .then(|| routed_download_url(&files_prefix, url))
                 } else {
                     upstream
                         .make_relative(&url)
                         .filter(|relative| !relative.starts_with("../"))
                         .map(|relative| {
-                            format!(
-                                "{PYTHON_SIMPLE_PREFIX}/{}",
-                                relative.trim_start_matches("./")
-                            )
+                            format!("{simple_prefix}/{}", relative.trim_start_matches("./"))
                         })
                 };
                 if let Some(routed) = routed {
@@ -45,7 +45,7 @@ pub(super) fn rewrite_python_html(
                 && let Ok(url) = upstream.join(&decode_html_entities(&provenance))
                 && allowed.contains(&url.origin())
             {
-                let routed = routed_download_url(PYTHON_FILES_PREFIX, url);
+                let routed = routed_download_url(&files_prefix, url);
                 element.set_attribute("data-provenance", &routed)?;
             }
             Ok(())
@@ -60,9 +60,11 @@ pub(super) fn rewrite_python_json(
     is_project_page: bool,
     bytes: &[u8],
     allowed: &HashSet<Origin>,
+    public_prefix: &str,
 ) -> Result<Bytes, ProxyError> {
     let mut metadata: Value = serde_json::from_slice(bytes)
         .map_err(|error| ProxyError::Malformed(format!("invalid Python metadata: {error}")))?;
+    let files_prefix = format!("{public_prefix}{PYTHON_FILES_PREFIX}");
     if is_project_page && let Some(files) = metadata.get_mut("files").and_then(Value::as_array_mut)
     {
         for file in files {
@@ -75,7 +77,7 @@ pub(super) fn rewrite_python_json(
                 else {
                     continue;
                 };
-                file[field] = Value::String(routed_download_url(PYTHON_FILES_PREFIX, url));
+                file[field] = Value::String(routed_download_url(&files_prefix, url));
             }
         }
     }
@@ -88,39 +90,59 @@ pub(super) fn rewrite_npm(
     upstream: &Url,
     bytes: &[u8],
     allowed: &HashSet<Origin>,
+    public_base: &str,
 ) -> Result<Bytes, ProxyError> {
     let mut metadata: Value = serde_json::from_slice(bytes)
         .map_err(|error| ProxyError::Malformed(format!("invalid npm metadata: {error}")))?;
-    rewrite_tarballs(&mut metadata, upstream, allowed);
+    let tarball_prefix = format!("{public_base}{NPM_TARBALL_PREFIX}");
+    rewrite_npm_dist_tarballs(&mut metadata, upstream, allowed, &tarball_prefix);
     serde_json::to_vec(&metadata)
         .map(Bytes::from)
         .map_err(|error| ProxyError::Malformed(error.to_string()))
 }
 
-fn rewrite_tarballs(value: &mut Value, upstream: &Url, allowed: &HashSet<Origin>) {
-    match value {
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                if name == "tarball" {
-                    if let Some(candidate) = value
-                        .as_str()
-                        .and_then(|candidate| upstream.join(candidate).ok())
-                        // A tarball the proxy would refuse to fetch keeps its real
-                        // URL so the client goes direct instead of getting a 403.
-                        .filter(|candidate| allowed.contains(&candidate.origin()))
-                    {
-                        let encoded = URL_SAFE_NO_PAD.encode(candidate.as_str());
-                        *value = Value::String(format!("{NPM_TARBALL_PREFIX}/{encoded}"));
-                    }
-                } else {
-                    rewrite_tarballs(value, upstream, allowed);
-                }
+/// Rewrites only `dist.tarball` fields on the packument root (version objects)
+/// and on each version entry under `versions`, avoiding accidental mutation of
+/// unrelated JSON fields named `"tarball"`.
+fn rewrite_npm_dist_tarballs(
+    metadata: &mut Value,
+    upstream: &Url,
+    allowed: &HashSet<Origin>,
+    tarball_prefix: &str,
+) {
+    let Some(root) = metadata.as_object_mut() else {
+        return;
+    };
+    if let Some(dist) = root.get_mut("dist") {
+        rewrite_dist_object(dist, upstream, allowed, tarball_prefix);
+    }
+    if let Some(versions) = root.get_mut("versions").and_then(Value::as_object_mut) {
+        for version in versions.values_mut() {
+            if let Some(dist) = version.get_mut("dist") {
+                rewrite_dist_object(dist, upstream, allowed, tarball_prefix);
             }
         }
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|value| rewrite_tarballs(value, upstream, allowed)),
-        _ => {}
+    }
+}
+
+fn rewrite_dist_object(
+    dist: &mut Value,
+    upstream: &Url,
+    allowed: &HashSet<Origin>,
+    tarball_prefix: &str,
+) {
+    let Some(tarball) = dist.get_mut("tarball") else {
+        return;
+    };
+    if let Some(candidate) = tarball
+        .as_str()
+        .and_then(|candidate| upstream.join(candidate).ok())
+        // A tarball the proxy would refuse to fetch keeps its real URL so the
+        // client goes direct instead of getting a 403.
+        .filter(|candidate| allowed.contains(&candidate.origin()))
+    {
+        let encoded = URL_SAFE_NO_PAD.encode(candidate.as_str());
+        *tarball = Value::String(format!("{tarball_prefix}/{encoded}"));
     }
 }
 

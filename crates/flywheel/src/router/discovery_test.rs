@@ -192,6 +192,29 @@ fn address_change_moves_no_ring_positions() {
 }
 
 #[test]
+fn address_change_clears_ejection_state_for_replaced_pod() {
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let state = state_with(&clock, 1, 300, three_members());
+    assert!(state.record_failure("flywheel-1"));
+    assert_eq!(state.ring().members().len(), 2);
+
+    let mut replaced = three_members();
+    replaced[1].address = "10.9.9.9:8080".parse().unwrap();
+    state.apply_snapshot(replaced);
+
+    assert_eq!(state.ring().members().len(), 3);
+    let member = state
+        .status()
+        .members
+        .into_iter()
+        .find(|found| found.id == "flywheel-1")
+        .unwrap();
+    assert!(!member.ejected);
+    assert_eq!(member.failures, 0);
+    assert_eq!(member.next_retry, None);
+}
+
+#[test]
 fn empty_snapshot_produces_an_empty_ring() {
     let clock = Arc::new(TestClock(AtomicU64::new(0)));
     let state = state_with(&clock, 1, 30, three_members());

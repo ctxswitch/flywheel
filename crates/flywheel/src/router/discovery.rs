@@ -7,8 +7,8 @@
 //! rebuilds preserve that bookkeeping for member IDs that remain discovered.
 
 use crate::{
-    agent::ring::{Ring, RingMember},
     clock::Clock,
+    router::ring::{Ring, RingMember},
 };
 use hickory_resolver::{
     TokioResolver,
@@ -38,7 +38,7 @@ pub struct SrvSnapshot {
     pub ttl: Duration,
 }
 
-/// DNS as the agent consumes it, so tests can supply deterministic answers.
+/// DNS as the router consumes it, so tests can supply deterministic answers.
 #[async_trait::async_trait]
 pub trait Resolver: Send + Sync {
     /// Resolves the SRV name to targets, ports, and the effective answer TTL.
@@ -208,7 +208,7 @@ impl RingState {
         if found.next_retry.is_some() || found.failures < self.failure_limit {
             return false;
         }
-        found.next_retry = Some(now + self.retry_timeout_seconds);
+        found.next_retry = Some(now.saturating_add(self.retry_timeout_seconds));
         rebuild(&mut inner, now);
         true
     }
@@ -224,9 +224,20 @@ impl RingState {
         let mut members = Vec::with_capacity(discovered.len());
         for member in discovered {
             let previous = member_mut(&mut inner.members, &member.id);
+            let same_address = previous
+                .as_ref()
+                .is_some_and(|health| health.member.address == member.address);
             members.push(MemberHealth {
-                failures: previous.as_ref().map_or(0, |health| health.failures),
-                next_retry: previous.as_ref().and_then(|health| health.next_retry),
+                failures: if same_address {
+                    previous.as_ref().map_or(0, |health| health.failures)
+                } else {
+                    0
+                },
+                next_retry: if same_address {
+                    previous.as_ref().and_then(|health| health.next_retry)
+                } else {
+                    None
+                },
                 member,
             });
         }
@@ -353,7 +364,7 @@ pub async fn refresh_once(
         match resolver.ips(&record.target).await {
             Ok(ips) if !ips.is_empty() => {
                 // Multiple addresses stay connection choices for one member; pick
-                // deterministically so every agent converges on the same address.
+                // deterministically so every router converges on the same address.
                 let ip = ips.into_iter().min().expect("non-empty address list");
                 members.push(RingMember {
                     id,
@@ -408,7 +419,7 @@ pub async fn run(
         let delay = match refresh_once(state, resolver, srv_name).await {
             Ok(ttl) => {
                 backoff = minimum;
-                // 70-90% of the effective TTL, so agents neither synchronize their
+                // 70-90% of the effective TTL, so routers neither synchronize their
                 // queries nor let an answer expire before its refresh.
                 jitter(ttl.clamp(minimum, refresh_max), 0.7, 0.9)
             }

@@ -8,13 +8,16 @@ use crate::{
         Durability, LocatedArtifact, PublicationOutcome, PublicationTarget, PublishRequest,
         StoredEncoding,
     },
-    transport::content_length,
+    transport::{
+        content_length,
+        negotiate::{RangeSelection, accepts_zstd, parse_range},
+    },
 };
 use async_compression::tokio::bufread::ZstdDecoder;
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -205,97 +208,4 @@ pub(super) async fn serve_located_artifact(
         }
     };
     builder.body(body).unwrap()
-}
-
-pub(super) fn accepts_zstd(headers: &HeaderMap) -> bool {
-    let mut best: Option<f32> = None;
-    for value in headers
-        .get_all(header::ACCEPT_ENCODING)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-    {
-        for item in value.split(',') {
-            let mut parts = item.split(';');
-            let Some(coding) = parts.next().map(str::trim) else {
-                continue;
-            };
-            if !coding.eq_ignore_ascii_case("zstd") {
-                continue;
-            }
-            let quality = parts
-                .filter_map(|param| param.trim().split_once('='))
-                .find_map(|(name, value)| {
-                    name.trim()
-                        .eq_ignore_ascii_case("q")
-                        .then(|| value.trim().parse::<f32>().ok())
-                        .flatten()
-                })
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            best = Some(best.map_or(quality, |current| current.max(quality)));
-        }
-    }
-    best.is_some_and(|quality| quality > 0.0)
-}
-
-#[derive(Clone, Copy, Debug)]
-enum RangeSelection {
-    Full,
-    Partial { start: u64, end: u64 },
-    Unsatisfiable,
-}
-
-/// Selects one identity-byte range. Invalid syntax, unsupported units, numeric
-/// overflow, and multipart requests are ignored as a normal full response; only a
-/// syntactically valid range that cannot overlap the representation is unsatisfiable.
-fn parse_range(value: Option<&HeaderValue>, len: u64) -> RangeSelection {
-    let Some(value) = value else {
-        return RangeSelection::Full;
-    };
-    let Ok(value) = value.to_str() else {
-        return RangeSelection::Full;
-    };
-    let Some(range) = value.strip_prefix("bytes=") else {
-        return RangeSelection::Full;
-    };
-    if range.contains(',') {
-        return RangeSelection::Full;
-    }
-    let Some((start, end)) = range.split_once('-') else {
-        return RangeSelection::Full;
-    };
-    if start.is_empty() {
-        let Ok(suffix) = end.parse::<u64>() else {
-            return RangeSelection::Full;
-        };
-        if suffix == 0 || len == 0 {
-            return RangeSelection::Unsatisfiable;
-        }
-        let start = len.saturating_sub(suffix);
-        return RangeSelection::Partial {
-            start,
-            end: len - 1,
-        };
-    }
-    let Ok(start) = start.parse::<u64>() else {
-        return RangeSelection::Full;
-    };
-    let end = if end.is_empty() {
-        None
-    } else {
-        let Ok(end) = end.parse::<u64>() else {
-            return RangeSelection::Full;
-        };
-        if end < start {
-            return RangeSelection::Full;
-        }
-        Some(end)
-    };
-    if start >= len {
-        return RangeSelection::Unsatisfiable;
-    }
-    RangeSelection::Partial {
-        start,
-        end: end.unwrap_or(len - 1).min(len - 1),
-    }
 }

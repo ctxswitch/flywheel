@@ -84,9 +84,12 @@ fn failed_observation_fails_closed_and_reports_degraded() {
         }
     }
     let ledger = ledger_from(Arc::new(Failing));
-    // An unreadable filesystem starts degraded and admits nothing.
+    // An unreadable filesystem starts degraded, admits nothing (including 0-byte
+    // writes), and never enters Reclaiming mode.
     assert!(ledger.degraded());
     assert!(!ledger.try_reserve(1));
+    assert!(!ledger.try_reserve(0));
+    assert_eq!(ledger.mode(), Mode::Normal);
 }
 
 #[test]

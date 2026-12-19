@@ -55,6 +55,12 @@ async fn write_atomic(path: &Path, body: &[u8]) -> anyhow::Result<()> {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error.into());
     }
+    // `tokio::fs::File::write_all` dispatches writes on the blocking pool; flush
+    // before dropping and renaming so the renamed file cannot be truncated.
+    if let Err(error) = file.flush().await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error.into());
+    }
     drop(file);
     publish_temporary(&temporary, path).await
 }

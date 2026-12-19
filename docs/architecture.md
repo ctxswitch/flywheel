@@ -115,7 +115,8 @@ The filesystem layout is:
     sha256/
       <digest[0..2]>/
         <digest[2..4]>/
-          <full-digest>
+          <full-digest>           Identity-encoded body
+          <full-digest>.zst       Zstandard-encoded body
 ```
 
 ## Artifact publication
@@ -134,9 +135,12 @@ Publication proceeds in this order:
    enforcing `max_upload_bytes`.
 4. Finish the selected on-disk encoding and verify the computed digest when the route
    supplied one.
-5. Acquire the transition stripe for the artifact identity.
-6. Atomically rename the complete temporary file to its content-addressed path.
-7. Commit the artifact record, eviction row, and optional reference in one RocksDB batch.
+5. Acquire the transition stripe for the artifact identity and inspect existing metadata.
+6. Atomically rename the complete temporary file to its encoding-scoped path (`<digest>`
+   for `Identity`, `<digest>.zst` for `Zstd`), overwriting orphans or promoting a
+   `BestEffort`/`Zstd` entry when a `Durable`/`Identity` upload arrives.
+7. Commit the artifact record, eviction row, and optional reference in one RocksDB batch
+   (and unlink any superseded encoding file after commit).
 8. Convert the reservation to committed usage and return success.
 
 The file rename happens before the metadata record becomes visible. A crash can leave a
@@ -207,12 +211,12 @@ other. The authoritative copy is whatever the route serves; a lost manifest just
 cold build before the next close rehydrates it. Cacheprog then issues one ordinary
 `GET /build-cache/http/go-<action>` per distinct predicted output from a bounded worker
 pool. Zero-size outputs never touch the network: every zero-size action shares the one
-empty object, which cacheprog synthesizes locally. A foreground get for an object the
-pool has queued or is mid-download waits for that download rather than repeating it, and
-a queued download that finds its object already on disk skips the fetch, so each object
-crosses the network at most once per session. Speculative GETs carry a telemetry-only
-request-purpose header so the agent can count them separately; the header changes nothing
-else.
+empty object, which cacheprog synthesizes locally. A foreground get for an object a worker is actively downloading waits for that download
+rather than repeating it (while overtaking queued-but-unstarted items to avoid head-of-line
+blocking), and a queued worker that finds its object already on disk skips the fetch, so
+each object crosses the network at most once per session. Speculative GETs carry a
+telemetry-only request-purpose header so the router can count them separately; the header
+changes nothing else.
 
 Every prefetched body is verified against the manifest before it enters the helper's local
 cache, and every failure — empty ring, missing or invalid manifest, failed download —
@@ -232,8 +236,8 @@ to the client without a second fetch.
 
 Python Simple API and npm metadata contain client-facing download locations. Flywheel
 rewrites those download links once on upstream fetch and caches the rewritten document
-(keyed with a fingerprint of the protocol's allowed-origin policy), so subsequent cache
-hits stream straight from disk without re-parsing HTML or JSON.
+(keyed with a fingerprint of the protocol's allowed-origin policy and resolved public base
+URL), so subsequent cache hits stream straight from disk without re-parsing HTML or JSON.
 
 Python HTML and JSON representations are negotiated and cached independently. HTML is
 parsed before anchor and provenance attributes are changed; JSON rewriting changes only
@@ -242,10 +246,10 @@ client. Core metadata and signature suffixes are translated back to their upstre
 companion files when the client follows a rewritten link.
 
 npm full metadata and abbreviated install metadata are also separate cache variants.
-Tarball fields are rewritten recursively, including scoped packages. Cargo's generated
-index configuration points crate downloads back through `/proxy/cargo/crates` with
-`"auth-required": false`. Go module responses and Cargo sparse index entries require no
-payload transformation.
+`dist.tarball` fields are rewritten to absolute URLs using `--public-url` (falling back to
+the request `Host`), including scoped packages. Cargo's generated `config.json` points
+crate downloads to absolute `<public-base>/proxy/cargo/crates` with `"auth-required":
+false`. Go module responses and Cargo sparse index entries require no payload transformation.
 
 The proxy boundary is package acquisition: Go module reads, the Python Simple API, npm
 install metadata and tarballs, and Cargo sparse reads. Publishing, account management,
@@ -301,22 +305,23 @@ read or eviction.
 
 ## Scaled deployment boundary
 
-The optional `flywheel agent` places request traffic across replicas with a consistent
+The optional `flywheel router` places request traffic across replicas with a consistent
 hash derived from the route's semantic identity. Raw artifacts and Bazel CAS objects with
-the same digest select the same owner. The agent does not replicate data or retry a failed
+the same digest select the same owner. The router does not replicate data or retry a failed
 request on a new owner.
 
-When no owner is available, build-cache reads degrade to misses and build-cache writes
-degrade to successful bypasses. Raw artifacts, references, and package traffic return a
-gateway or availability error. The agent's readiness endpoint means that the process can
-serve this degradation contract; ring membership must be monitored separately.
+When no owner is available, build-cache reads degrade to misses and best-effort build-cache
+writes (generic HTTP and Bazel action cache) degrade to successful bypasses. Raw artifacts,
+Bazel CAS writes, references, and package traffic return a gateway or availability error.
+The router's readiness endpoint means that the process can serve this degradation contract;
+ring membership must be monitored separately.
 
 ## Source map
 
 | Area | Primary source |
 | --- | --- |
 | Process wiring and startup | `crates/flywheel/src/lib.rs`, `crates/flywheel/src/main.rs` |
-| HTTP API and route classification | `crates/flywheel/src/transport/http/`, `crates/flywheel/src/transport/routes.rs` |
+| HTTP API, negotiation, and route classification | `crates/flywheel/src/transport/http/`, `crates/flywheel/src/transport/negotiate.rs`, `crates/flywheel/src/transport/routes.rs` |
 | Cache workflow and maintenance | `crates/flywheel/src/cache/service.rs` |
 | Capacity accounting | `crates/flywheel/src/cache/space.rs` |
 | Recency tracking | `crates/flywheel/src/cache/recent_use.rs` |
@@ -325,6 +330,6 @@ serve this degradation contract; ring membership must be monitored separately.
 | RocksDB schema and transitions | `crates/flywheel/src/storage/metadata/rocksdb.rs` |
 | Record encoding | `crates/flywheel/src/storage/records.rs` |
 | Package proxy | `crates/flywheel/src/proxy/`, `crates/flywheel/src/transport/http/packages.rs` |
-| Scaled routing agent | `crates/flywheel/src/agent/` |
+| Scaled shard router | `crates/flywheel/src/router/` |
 | Go cache helper and session manifest | `crates/cacheprog/src/` |
 | Telemetry and prefetch observation | `crates/flywheel/src/telemetry.rs` |

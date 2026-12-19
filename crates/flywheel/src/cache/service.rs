@@ -223,6 +223,17 @@ impl CacheService {
         self.locate_local(artifact).await
     }
 
+    /// Checks whether an artifact has both metadata and its backing file on disk
+    /// without recording cache hit/miss metrics. Used by the package proxy before
+    /// attaching conditional revalidation headers so an evicted body does not
+    /// trigger a `304 Not Modified` for missing bytes.
+    pub(crate) async fn has_artifact(&self, artifact: ArtifactId) -> Result<bool, CacheError> {
+        let Some(metadata) = self.metadata.artifact(artifact).await? else {
+            return Ok(false);
+        };
+        Ok(self.files.exists(artifact, metadata.encoding).await?)
+    }
+
     pub async fn bind_reference(
         &self,
         reference: ReferenceKey,
@@ -273,19 +284,29 @@ impl CacheService {
     /// missing) self-heals lazily on GET or eviction instead.
     pub async fn reconcile(&self) -> Result<(), CacheError> {
         self.files.remove_temporary_files().await?;
-        for artifact in self
+        for (artifact, encoding) in self
             .files
             .orphan_scan(self.policy.orphan_scan_limit)
             .await?
         {
-            if self.metadata.artifact(artifact).await?.is_some() {
+            if self
+                .metadata
+                .artifact(artifact)
+                .await?
+                .is_some_and(|meta| meta.encoding == encoding)
+            {
                 continue;
             }
             let _stripe = self.stripes.artifact(artifact).await;
             // Re-check under the stripe so we never race a concurrent publication of the
             // same identity.
-            if self.metadata.artifact(artifact).await?.is_none() {
-                self.files.remove(artifact).await?;
+            if !self
+                .metadata
+                .artifact(artifact)
+                .await?
+                .is_some_and(|meta| meta.encoding == encoding)
+            {
+                self.files.remove(artifact, encoding).await?;
             }
         }
         Ok(())
@@ -302,6 +323,17 @@ impl CacheService {
         Ok(())
     }
 
+    /// Exports the current ledger snapshot into Prometheus gauges so scrapes
+    /// reflect live state even between maintenance ticks and immediately after startup.
+    pub fn record_space_metrics(&self) {
+        let snapshot = self.space.snapshot();
+        self.metrics.record_space(
+            snapshot.free_observed,
+            snapshot.reserved,
+            snapshot.committed_since,
+        );
+    }
+
     /// Bounded, scan-free reclamation over the ordered eviction-queue heads.
     ///
     /// The space ledger's Normal/Reclaiming mode (low/high watermark hysteresis) drives
@@ -309,13 +341,25 @@ impl CacheService {
     /// used one is requeued instead of evicted; in Reclaiming the recency filter is
     /// ignored and queue heads are evicted toward the high watermark.
     pub async fn run_maintenance_once(&self) -> Result<usize, CacheError> {
-        self.space.refresh();
-        let snapshot = self.space.snapshot();
-        self.metrics.record_space(
-            snapshot.free_observed,
-            snapshot.reserved,
-            snapshot.committed_since,
-        );
+        self.run_maintenance_pass(true).await
+    }
+
+    /// Runs one bounded maintenance pass, optionally skipping the initial `statvfs`
+    /// refresh when the caller's previous burst pass already refreshed after
+    /// reclaiming.
+    pub(crate) async fn run_maintenance_pass(
+        &self,
+        refresh_before: bool,
+    ) -> Result<usize, CacheError> {
+        if refresh_before {
+            self.space.refresh_async().await;
+            self.record_space_metrics();
+        }
+        // Never evict artifacts while free-space observation is failing: unknown
+        // capacity must fail writes closed, not wipe out the cache.
+        if self.space.degraded() {
+            return Ok(0);
+        }
         let mode = self.space.mode();
         let now = self.clock.now();
         let mut remaining_bytes = self.policy.reclaim_byte_limit;
@@ -337,10 +381,13 @@ impl CacheService {
             if mode == Mode::Normal && self.recent_use.seen(candidate.artifact) {
                 // Recently used: extend the soft deadline instead of evicting.
                 let new_deadline = now.saturating_add(self.policy.expiry_seconds);
-                self.metadata
+                if self
+                    .metadata
                     .requeue(candidate.artifact, candidate.eligible_at, new_deadline)
-                    .await?;
-                self.metrics.requeued();
+                    .await?
+                {
+                    self.metrics.requeued();
+                }
                 continue;
             }
             // Unlink the body BEFORE deleting metadata, so a crash between the two
@@ -354,7 +401,9 @@ impl CacheService {
             if let Some(metadata) = self.metadata.artifact(candidate.artifact).await?
                 && metadata.eligible_at == candidate.eligible_at
             {
-                self.files.remove(candidate.artifact).await?;
+                self.files
+                    .remove(candidate.artifact, metadata.encoding)
+                    .await?;
             }
             match self
                 .metadata
@@ -367,6 +416,10 @@ impl CacheService {
                 }
                 Evicted::Stale => {}
             }
+        }
+        if reclaimed > 0 {
+            self.space.refresh_async().await;
+            self.record_space_metrics();
         }
         self.metrics.reclaimed(reclaimed as u64);
         Ok(reclaimed)
@@ -394,7 +447,7 @@ impl CacheService {
         // Open the published file directly rather than stat-ing first: a cache hit is
         // the hottest path, and the open both proves existence and yields the handle the
         // response streams, so we spend one filesystem syscall instead of two.
-        if let Some(file) = self.files.open_body(artifact).await? {
+        if let Some(file) = self.files.open_body(artifact, metadata.encoding).await? {
             return Ok(Some(LocatedArtifact {
                 artifact,
                 file,
@@ -402,18 +455,18 @@ impl CacheService {
             }));
         }
         // Serialize under the transition stripe and re-check before deleting metadata so
-        // a concurrent republish cannot have its freshly committed metadata wiped.
+        // a concurrent republish or encoding promotion cannot have its freshly committed
+        // metadata wiped.
         let _stripe = self.stripes.artifact(artifact).await;
-        if let Some(file) = self.files.open_body(artifact).await? {
-            return Ok(self
-                .metadata
-                .artifact(artifact)
-                .await?
-                .map(|metadata| LocatedArtifact {
-                    artifact,
-                    file,
-                    metadata,
-                }));
+        let Some(metadata) = self.metadata.artifact(artifact).await? else {
+            return Ok(None);
+        };
+        if let Some(file) = self.files.open_body(artifact, metadata.encoding).await? {
+            return Ok(Some(LocatedArtifact {
+                artifact,
+                file,
+                metadata,
+            }));
         }
         self.metadata.remove_artifact(artifact).await?;
         Ok(None)
@@ -425,20 +478,60 @@ impl CacheService {
         staged: StagedArtifact,
         commit: Commit,
     ) -> Result<Publication, CacheError> {
+        if staged.digest != artifact.digest() {
+            staged.discard().await;
+            return Err(CacheError::DigestMismatch);
+        }
         let len = staged.len;
         let stored_len = staged.stored_len;
         let encoding = staged.encoding;
         // Staging and hashing are already complete; take the transition stripe only for
         // the final rename-and-commit so a slow publish blocks only this one identity.
         let _stripe = self.stripes.artifact(artifact).await;
+
+        let existing = self.metadata.artifact(artifact).await?;
+        let existing_intact = match existing.as_ref() {
+            Some(meta) => self.files.exists(artifact, meta.encoding).await?,
+            None => false,
+        };
+        let needs_promotion = existing.as_ref().is_some_and(|meta| {
+            // Never downgrade Identity -> Zstd; only promote Zstd -> Identity or
+            // BestEffort -> Durable so raw artifact / Bazel CAS guarantees hold.
+            (matches!(encoding, StoredEncoding::Identity)
+                && matches!(meta.encoding, StoredEncoding::Zstd))
+                || (matches!(commit.durability, Durability::Durable) && !meta.durable)
+        });
+        if existing_intact && !needs_promotion {
+            staged.discard().await;
+            if let Some((reference, record)) = commit.reference {
+                self.metadata
+                    .bind_reference(reference, record, commit.durability)
+                    .await?;
+            }
+            return Ok(Publication {
+                artifact,
+                outcome: PublicationOutcome::Existing,
+            });
+        }
+
+        // Metadata is absent (any file on disk is an orphan), the recorded body is
+        // missing, or we are promoting encoding/durability: atomically replace any
+        // file at the encoding-scoped target path.
         let file_publication = self
             .files
-            .publish(artifact, staged, commit.durability)
+            .publish(artifact, staged, commit.durability, true)
             .await?;
-        let (reservation, committed_len) = match file_publication {
-            FilePublication::Created(reservation) => (reservation, stored_len),
-            FilePublication::Existing(reservation) => (reservation, 0),
+        let reservation = match file_publication {
+            FilePublication::Created(reservation) | FilePublication::Existing(reservation) => {
+                reservation
+            }
         };
+        let replace_metadata = existing.is_some();
+        let superseded_encoding = existing
+            .as_ref()
+            .filter(|meta| meta.encoding != encoding)
+            .map(|meta| meta.encoding);
+
         let now = self.clock.now();
         let created = match self
             .metadata
@@ -451,9 +544,11 @@ impl CacheService {
                     eligible_at: now.saturating_add(self.policy.expiry_seconds),
                     stored_len,
                     encoding,
+                    durable: matches!(commit.durability, Durability::Durable),
                 },
                 commit.reference,
                 commit.durability,
+                replace_metadata,
             )
             .await
         {
@@ -463,9 +558,12 @@ impl CacheService {
                 return Err(error.into());
             }
         };
-        // Commit only blocks installed by this publication. A duplicate used staging
-        // capacity but allocated no new final file, so committing zero releases it all.
-        reservation.commit(committed_len);
+        if let Some(old_encoding) = superseded_encoding {
+            // Best-effort removal of the superseded encoding file after metadata
+            // commits; if unlink fails, startup reconciliation reclaims it.
+            let _ = self.files.remove(artifact, old_encoding).await;
+        }
+        reservation.commit(stored_len);
         let outcome = if created {
             PublicationOutcome::Created
         } else {

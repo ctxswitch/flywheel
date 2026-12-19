@@ -1,0 +1,165 @@
+{{- if .Values.router.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "flywheel.routerName" . }}
+  labels:
+    {{- include "flywheel.routerLabels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not .Values.router.autoscaling.enabled }}
+  replicas: {{ .Values.router.replicas }}
+  {{- end }}
+  minReadySeconds: {{ .Values.router.minReadySeconds }}
+  revisionHistoryLimit: {{ .Values.router.revisionHistoryLimit }}
+  strategy:
+    {{- toYaml .Values.router.strategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "flywheel.routerSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "flywheel.routerPodLabels" . | nindent 8 }}
+      {{- with (mergeOverwrite (dict) .Values.commonAnnotations .Values.router.podAnnotations) }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "flywheel.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.router.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.router.runtimeClassName }}
+      runtimeClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.router.schedulerName }}
+      schedulerName: {{ . | quote }}
+      {{- end }}
+      containers:
+        - name: router
+          image: {{ include "flywheel.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - router
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.router.logFilter | quote }}
+            - name: FLYWHEEL_ROUTER_LISTEN
+              value: {{ printf "0.0.0.0:%v" .Values.router.port | quote }}
+            - name: FLYWHEEL_ROUTER_SRV
+              value: {{ include "flywheel.srvName" . | quote }}
+            - name: FLYWHEEL_ROUTER_REFRESH_MAX
+              value: {{ .Values.router.refreshMax | quote }}
+            - name: FLYWHEEL_ROUTER_FAILURE_LIMIT
+              value: {{ .Values.router.failureLimit | quote }}
+            - name: FLYWHEEL_ROUTER_RETRY_TIMEOUT
+              value: {{ .Values.router.retryTimeout | quote }}
+            - name: FLYWHEEL_ROUTER_CONNECT_TIMEOUT
+              value: {{ .Values.router.connectTimeout | quote }}
+            - name: FLYWHEEL_ROUTER_IDLE_READ_TIMEOUT
+              value: {{ .Values.router.idleReadTimeout | quote }}
+            {{- with .Values.router.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.router.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: router
+              containerPort: {{ .Values.router.port }}
+              protocol: TCP
+          {{- if .Values.router.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: router
+            periodSeconds: {{ .Values.router.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.router.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.router.startupProbe.failureThreshold }}
+            successThreshold: {{ .Values.router.startupProbe.successThreshold }}
+          {{- end }}
+          {{- if .Values.router.readinessProbe.enabled }}
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: router
+            periodSeconds: {{ .Values.router.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.router.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.router.readinessProbe.failureThreshold }}
+            successThreshold: {{ .Values.router.readinessProbe.successThreshold }}
+          {{- end }}
+          {{- if .Values.router.livenessProbe.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: router
+            periodSeconds: {{ .Values.router.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.router.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.router.livenessProbe.failureThreshold }}
+            successThreshold: {{ .Values.router.livenessProbe.successThreshold }}
+          {{- end }}
+          {{- with .Values.router.lifecycle }}
+          lifecycle:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.router.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.router.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.router.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          {{- if .Values.router.tmpDir.sizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.router.tmpDir.sizeLimit | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- with .Values.router.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if .Values.router.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.router.topologySpread.maxSkew }}
+          topologyKey: {{ .Values.router.topologySpread.topologyKey | quote }}
+          whenUnsatisfiable: {{ .Values.router.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "flywheel.routerSelector" . | nindent 14 }}
+      {{- end }}
+      {{- with .Values.router.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

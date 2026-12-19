@@ -19,10 +19,10 @@ use crate::{
     },
     store,
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::StreamExt;
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -175,8 +175,11 @@ pub(super) fn compose_label(module: Option<&str>, goos: &str, goarch: &str, cwd:
 pub(super) fn parse_module_path(go_mod: &str) -> Option<String> {
     for line in go_mod.lines() {
         let line = line.split("//").next().unwrap_or("").trim();
-        if let Some(path) = line.strip_prefix("module") {
-            let path = path.trim().trim_matches('"');
+        if let Some(rest) = line
+            .strip_prefix("module")
+            .and_then(|rest| rest.strip_prefix(|ch: char| ch.is_ascii_whitespace()))
+        {
+            let path = rest.trim().trim_matches('"');
             if !path.is_empty() {
                 return Some(path.to_owned());
             }
@@ -221,6 +224,34 @@ fn host_goarch() -> &'static str {
 /// one output, so a single synthesized empty file answers all of them locally.
 const EMPTY_OUTPUT: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// Strict lowercase hex validators for untrusted manifest keys (`action` and
+/// `output`). Prevents path traversal (`../`, `/abs/path`) when joining `output`
+/// onto the local cache directory or `action` onto the remote URL base.
+fn is_valid_action_hex(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.len().is_multiple_of(2)
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_output_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Drops any manifest entries with invalid `action` or `output` identifiers before
+/// they can reach filesystem paths or remote URLs.
+pub(super) fn sanitize_manifest(mut manifest: Manifest) -> Manifest {
+    manifest.entries.retain(|action, entry| {
+        is_valid_action_hex(action) && is_valid_output_digest(&entry.output)
+    });
+    manifest
+}
+
 async fn fetch_manifest(
     client: &reqwest::Client,
     base: &reqwest::Url,
@@ -229,7 +260,8 @@ async fn fetch_manifest(
     Ok(match remote::send_get(client, base, manifest_key).await? {
         Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
             .ok()
-            .filter(|manifest| manifest.version == MANIFEST_VERSION),
+            .filter(|manifest| manifest.version == MANIFEST_VERSION)
+            .map(sanitize_manifest),
         None => None,
     })
 }
@@ -266,7 +298,7 @@ async fn prefetch(
     directory: &Path,
     manifest_key: &str,
     concurrency: usize,
-    state: &SessionState,
+    state: &Arc<SessionState>,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let manifest = fetch_manifest(client, base, manifest_key)
@@ -322,51 +354,65 @@ async fn prefetch(
         return Ok(());
     }
 
-    let limit = Arc::new(tokio::sync::Semaphore::new(concurrency));
-    let mut downloads: FuturesUnordered<_> = wanted
-        .iter()
-        .map(|&(action, entry)| {
-            let limit = Arc::clone(&limit);
-            // Register before the download queues behind the concurrency bound so
-            // a foreground get for any wanted output — queued or actively
-            // downloading — waits for the pool instead of duplicating the fetch.
-            let inflight = state.begin_download(&entry.output);
-            async move {
-                let _inflight = inflight;
-                let _permit = limit
-                    .acquire_owned()
-                    .await
-                    .expect("prefetch semaphore is never closed");
+    let attempted = wanted.len();
+    let queue = Arc::new(Mutex::new(
+        wanted
+            .into_iter()
+            .map(|(action, entry)| (action.to_owned(), entry.clone()))
+            .collect::<VecDeque<_>>(),
+    ));
+    let workers = concurrency.min(attempted);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let client = client.clone();
+        let base = base.clone();
+        let directory = directory.to_path_buf();
+        let manifest_key = manifest_key.to_owned();
+        let state = Arc::clone(state);
+        handles.push(tokio::spawn(async move {
+            let mut downloaded = 0usize;
+            let mut bytes = 0u64;
+            while let Some((action, entry)) = {
+                let mut guard = queue.lock().expect("prefetch queue lock");
+                guard.pop_front()
+            } {
+                // Register in-flight only when a worker actually starts fetching
+                // this output, so foreground gets never block behind queued items
+                // that have not started yet.
+                let _inflight = state.begin_download(&entry.output);
                 match download_object(
-                    client,
-                    base,
-                    directory,
-                    manifest_key,
+                    &client,
+                    &base,
+                    &directory,
+                    &manifest_key,
                     concurrency,
-                    (action, entry),
+                    (&action, &entry),
                 )
                 .await
                 {
-                    Ok(published) => published,
+                    Ok(Some(size)) => {
+                        downloaded += 1;
+                        bytes += size;
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         // Every per-object failure is just a future foreground miss.
                         tracing::debug!(%error, "prefetch download skipped");
-                        None
                     }
                 }
             }
-        })
-        .collect();
-    let attempted = downloads.len();
+            (downloaded, bytes)
+        }));
+    }
     let mut downloaded = 0usize;
     let mut bytes = 0u64;
-    while let Some(published) = downloads.next().await {
-        if let Some(size) = published {
-            downloaded += 1;
-            bytes += size;
+    for handle in handles {
+        if let Ok((worker_downloaded, worker_bytes)) = handle.await {
+            downloaded += worker_downloaded;
+            bytes += worker_bytes;
         }
     }
-    drop(downloads);
     tracing::debug!(
         advertised,
         local,

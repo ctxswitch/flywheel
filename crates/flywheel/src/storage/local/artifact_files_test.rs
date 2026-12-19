@@ -252,7 +252,7 @@ async fn digest_mismatch_on_publish_removes_temporary_file_and_releases_capacity
 
     let wrong_artifact = artifact(b"different");
     let failed = files
-        .publish(wrong_artifact, staged, Durability::BestEffort)
+        .publish(wrong_artifact, staged, Durability::BestEffort, false)
         .await;
 
     assert!(matches!(failed, Err(LocalError::DigestMismatch)));
@@ -281,7 +281,7 @@ async fn dropping_a_published_reservation_commits_its_stored_size() {
         panic!("staging should fit");
     };
     let publication = files
-        .publish(artifact(b"data"), staged, Durability::BestEffort)
+        .publish(artifact(b"data"), staged, Durability::BestEffort, false)
         .await
         .unwrap();
     let FilePublication::Created(reservation) = publication else {
@@ -375,7 +375,7 @@ async fn duplicate_publication_releases_the_second_reservation() {
             panic!("staging should fit");
         };
         let publication = files
-            .publish(artifact, staged, Durability::BestEffort)
+            .publish(artifact, staged, Durability::BestEffort, false)
             .await
             .unwrap();
         match publication {
@@ -431,7 +431,13 @@ async fn open_body_returns_none_when_missing_and_reads_published_bytes() {
     let payload = b"artifact body bytes";
     let id = artifact(payload);
 
-    assert!(files.open_body(id).await.unwrap().is_none());
+    assert!(
+        files
+            .open_body(id, StoredEncoding::Identity)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let StageOutcome::Ready(staged) = files
         .stage(
@@ -448,7 +454,7 @@ async fn open_body_returns_none_when_missing_and_reads_published_bytes() {
         panic!("staging should fit");
     };
     let FilePublication::Created(reservation) = files
-        .publish(id, staged, Durability::BestEffort)
+        .publish(id, staged, Durability::BestEffort, false)
         .await
         .unwrap()
     else {
@@ -457,11 +463,33 @@ async fn open_body_returns_none_when_missing_and_reads_published_bytes() {
     reservation.commit(payload.len() as u64);
 
     let mut file = files
-        .open_body(id)
+        .open_body(id, StoredEncoding::Identity)
         .await
         .unwrap()
         .expect("published body should open");
     let mut read = Vec::new();
     file.read_to_end(&mut read).await.unwrap();
     assert_eq!(read, payload);
+}
+
+#[tokio::test]
+async fn oversized_content_length_fails_before_reserving_capacity() {
+    let directory = TempDir::new().unwrap();
+    let files = ArtifactFiles::open(directory.path(), 16).await.unwrap();
+    // Free capacity is smaller than max_bytes: an oversized Content-Length must
+    // still fail immediately with TooLarge rather than OutOfSpace/Rejected.
+    let accounting = Arc::new(Accounting::new(4));
+    let result = files
+        .stage(
+            body([Ok(b"payload".as_slice())]),
+            8,
+            Some(100),
+            accounting.clone(),
+            Durability::Durable,
+            StoredEncoding::Identity,
+        )
+        .await;
+    assert!(matches!(result, Err(LocalError::TooLarge)));
+    assert_eq!(accounting.reserved(), 0);
+    assert_eq!(accounting.committed(), 0);
 }

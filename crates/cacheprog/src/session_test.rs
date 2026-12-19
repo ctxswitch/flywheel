@@ -2,7 +2,7 @@ use super::{
     manifest::{
         MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
     },
-    session::{UsedEntry, compose_label, merge_manifest, parse_module_path},
+    session::{UsedEntry, compose_label, merge_manifest, parse_module_path, sanitize_manifest},
 };
 use std::collections::HashMap;
 
@@ -90,6 +90,7 @@ fn session_labels_prefer_the_module_path_and_platform() {
         Some("quoted/path".to_owned())
     );
     assert_eq!(parse_module_path("go 1.24\n"), None);
+    assert_eq!(parse_module_path("modulefoo bar\n"), None);
 
     let cwd = std::path::Path::new("/work/repo");
     assert_eq!(
@@ -97,4 +98,27 @@ fn session_labels_prefer_the_module_path_and_platform() {
         "example.com/widget linux/arm64"
     );
     assert_eq!(compose_label(None, "linux", "arm64", cwd), "/work/repo");
+}
+
+#[test]
+fn sanitize_manifest_drops_path_traversal_and_non_hex_entries() {
+    let valid_action = format!("{:064x}", 0x1234_abcd_u64);
+    let valid_output = format!("{:064x}", 0xdead_beef_u64);
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        entries: HashMap::from([
+            (valid_action.clone(), manifest_entry(&valid_output, 10)),
+            ("../escape".to_owned(), manifest_entry(&valid_output, 10)),
+            (format!("{:064x}", 3), manifest_entry("/etc/passwd", 10)),
+            (format!("{:064x}", 4), manifest_entry("../../outside", 10)),
+            (
+                format!("{:064x}", 5),
+                manifest_entry(&valid_output.to_uppercase(), 10),
+            ),
+        ]),
+    };
+
+    let sanitized = sanitize_manifest(manifest);
+    assert_eq!(sanitized.entries.len(), 1);
+    assert!(sanitized.entries.contains_key(&valid_action));
 }
