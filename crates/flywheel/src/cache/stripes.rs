@@ -6,9 +6,10 @@ use tokio::sync::{Mutex, MutexGuard};
 /// so mutation-serialization memory is bounded.
 const STRIPES: usize = 512;
 
-/// A fixed array of asynchronous mutexes that serializes only the final metadata and
-/// file transition for one artifact digest. Staging, hashing, reads, and physical
-/// unlink all run outside these locks.
+/// A fixed array of asynchronous mutexes that serializes metadata and final-path
+/// transitions (publish, eviction unlink+delete, self-healing removal, and orphan
+/// cleanup) for one artifact digest. Staging, hashing, and hot-path reads run outside
+/// these locks.
 pub(crate) struct Stripes {
     artifacts: Box<[Mutex<()>]>,
 }

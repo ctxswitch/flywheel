@@ -17,6 +17,10 @@ impl Reference {
 
     /// The same rule `parse` applies, for callers that only need the verdict and
     /// would otherwise allocate an owned reference just to drop it.
+    ///
+    /// Note that `:` is deliberately excluded: internal `ReferenceKey` namespaces
+    /// (`build:*`, `proxy:*`) rely on `:` as their prefix separator so user references
+    /// can never collide with internal build-cache or proxy bindings.
     pub fn is_valid(value: &str) -> bool {
         !value.is_empty()
             && value.len() <= MAX_REFERENCE_LEN
@@ -28,9 +32,32 @@ impl Reference {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
 
-    pub fn into_string(self) -> String {
-        self.0
+/// Typed key partitioning the RocksDB `references` column family across user
+/// references, build-cache entries, and package-proxy entries.
+///
+/// Encoding is centralized here so internal namespaces cannot drift or collide with
+/// caller-supplied [`Reference`] names.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum ReferenceKey {
+    User(Reference),
+    BuildHttp(String),
+    BuildBazelAc(String),
+    Proxy {
+        protocol: &'static str,
+        digest: String,
+    },
+}
+
+impl ReferenceKey {
+    pub fn encode(&self) -> String {
+        match self {
+            Self::User(reference) => reference.as_str().to_owned(),
+            Self::BuildHttp(key) => format!("build:http:{key}"),
+            Self::BuildBazelAc(hash) => format!("build:bazel-ac:{hash}"),
+            Self::Proxy { protocol, digest } => format!("proxy:{protocol}:{digest}"),
+        }
     }
 }
 

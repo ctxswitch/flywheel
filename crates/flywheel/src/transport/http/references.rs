@@ -1,5 +1,8 @@
 use super::{AppState, acquire_foreground, busy_response};
-use crate::{artifact::ArtifactId, reference::Reference};
+use crate::{
+    artifact::ArtifactId,
+    reference::{Reference, ReferenceKey},
+};
 use axum::{
     Json,
     extract::{Path, State},
@@ -54,7 +57,7 @@ pub(super) async fn put(
     };
     match state
         .cache
-        .bind_reference(reference.into_string(), artifact)
+        .bind_reference(ReferenceKey::User(reference), artifact)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -83,7 +86,11 @@ pub(super) async fn get(
     let Some(_permit) = acquire_foreground(&state) else {
         return busy_response();
     };
-    match state.cache.resolve_reference(reference.as_str()).await {
+    match state
+        .cache
+        .resolve_reference(&ReferenceKey::User(reference))
+        .await
+    {
         Ok(Some(record)) => Json(ArtifactBinding {
             algorithm: ArtifactId::ALGORITHM.to_owned(),
             digest: record.artifact.digest().to_string(),
@@ -119,7 +126,11 @@ pub(super) async fn delete(
     let Some(_permit) = acquire_foreground(&state) else {
         return busy_response();
     };
-    match state.cache.delete_reference(reference.as_str()).await {
+    match state
+        .cache
+        .delete_reference(&ReferenceKey::User(reference))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             tracing::error!(error = %error, "reference deletion failed");

@@ -7,7 +7,8 @@ use crate::{
     cache::{CacheError, CacheService},
     proxy::ProxyService,
     telemetry::{
-        Metrics, PrefetchObservation, metrics_response, observe_prefetch_body, request_id,
+        Metrics, PrefetchObservation, PrefetchOutcome, metrics_response, observe_prefetch_body,
+        request_id,
     },
     transport::{routes::classify_route, with_http_tracing},
 };
@@ -20,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures_util::StreamExt;
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
 pub struct AppState {
@@ -59,6 +61,19 @@ pub(super) fn acquire_foreground(state: &AppState) -> Option<ForegroundPermit> {
             None
         }
     }
+}
+
+/// Streams a body while holding the foreground permit until the stream is dropped.
+pub(super) fn body_with_permit<S, E>(stream: S, permit: ForegroundPermit) -> Body
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + Unpin + 'static,
+    E: Into<axum::BoxError> + 'static,
+{
+    let stream =
+        futures_util::stream::unfold((stream, permit), |(mut stream, permit)| async move {
+            stream.next().await.map(|item| (item, (stream, permit)))
+        });
+    Body::from_stream(stream)
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -184,7 +199,10 @@ async fn count_request(
         response_headers_duration,
     );
     match observation {
-        Some(observation) => observe_prefetch_body(response, observation),
+        Some(observation) => {
+            let outcome = PrefetchOutcome::from_status(response.status());
+            observe_prefetch_body(response, observation, outcome)
+        }
         None => response,
     }
 }

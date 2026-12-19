@@ -82,6 +82,10 @@ struct State {
 pub struct SpaceLedger {
     source: Arc<dyn FreeSpace>,
     policy: SpacePolicy,
+    /// Serializes free-space refreshes so overlapping refreshes cannot double-subtract
+    /// `committed_since` or overwrite a newer observation with an older one, without
+    /// blocking `try_reserve`/`commit` on `statvfs`.
+    refresh_lock: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -92,6 +96,7 @@ impl SpaceLedger {
         let ledger = Self {
             source,
             policy,
+            refresh_lock: Mutex::new(()),
             state: Mutex::new(State {
                 free_observed: 0,
                 reserved: 0,
@@ -104,19 +109,28 @@ impl SpaceLedger {
         ledger
     }
 
-    /// Re-observes filesystem free space and resets the committed-since counter, since
-    /// the fresh observation already reflects previously committed bytes. The sample
-    /// and reset happen under the ledger lock so a concurrent commit is either fully
-    /// reflected in the new observation or preserved in `committed_since` — never lost.
+    /// Re-observes filesystem free space and subtracts the `committed_since` bytes
+    /// already accounted before sampling. Any `commit` that races with `free_bytes`
+    /// remains in `committed_since` rather than being lost (conservatively reconciled
+    /// on the next refresh), while `try_reserve` and `commit` never block on `statvfs`.
     /// A failed observation retains the last trusted value and marks the ledger
     /// degraded so no new reservations are admitted until it recovers.
     pub fn refresh(&self) {
+        let _refresh = self
+            .refresh_lock
+            .lock()
+            .expect("space refresh lock poisoned");
+        let committed_before = self
+            .state
+            .lock()
+            .expect("space ledger poisoned")
+            .committed_since;
         let observation = self.source.free_bytes();
         let mut state = self.state.lock().expect("space ledger poisoned");
         match observation {
             Some(free) => {
                 state.free_observed = free;
-                state.committed_since = 0;
+                state.committed_since = state.committed_since.saturating_sub(committed_before);
                 state.degraded = false;
             }
             None => {

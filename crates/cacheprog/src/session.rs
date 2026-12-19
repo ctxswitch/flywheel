@@ -9,12 +9,15 @@
 //! it lands in the scratch directory, and anything missing falls back to a normal
 //! get, so correctness never depends on it.
 
-use super::manifest::{
-    MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
-};
 use crate::{
-    REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH,
-    REQUEST_SESSION_HEADER,
+    manifest::{
+        MANIFEST_MAX_AGE_SECONDS, MANIFEST_MAX_ENTRIES, MANIFEST_VERSION, Manifest, ManifestEntry,
+    },
+    remote::{
+        self, REQUEST_PREFETCH_CONCURRENCY_HEADER, REQUEST_PURPOSE_HEADER,
+        REQUEST_PURPOSE_PREFETCH, REQUEST_SESSION_HEADER,
+    },
+    store,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use sha2::{Digest as _, Sha256};
@@ -223,7 +226,7 @@ async fn fetch_manifest(
     base: &reqwest::Url,
     manifest_key: &str,
 ) -> anyhow::Result<Option<Manifest>> {
-    Ok(match super::send_get(client, base, manifest_key).await? {
+    Ok(match remote::send_get(client, base, manifest_key).await? {
         Some(response) => serde_json::from_slice::<Manifest>(&response.bytes().await?)
             .ok()
             .filter(|manifest| manifest.version == MANIFEST_VERSION),
@@ -287,7 +290,7 @@ async fn prefetch(
             // foreground miss, like any other per-object failure, so it neither
             // counts as local nor stops the pass.
             if entry.output == EMPTY_OUTPUT
-                && super::write_disk_file(directory, &entry.output, &[])
+                && store::write_disk_file(directory, &entry.output, &[])
                     .await
                     .is_ok()
             {
@@ -296,10 +299,10 @@ async fn prefetch(
             continue;
         }
         let path = directory.join(&entry.output);
-        if super::file_has_size(&path, entry.size).await {
+        if store::file_has_size(&path, entry.size).await {
             // Still predicted, so keep it inside the pruning window even if this
             // build never asks for it.
-            super::touch(&path);
+            store::touch(&path).await;
             local += 1;
             continue;
         }
@@ -393,23 +396,23 @@ async fn download_object(
     let path = directory.join(&entry.output);
     // The work list was computed at startup; a foreground get may have published
     // this object while the download waited behind the concurrency bound.
-    if super::file_has_size(&path, entry.size).await {
+    if store::file_has_size(&path, entry.size).await {
         return Ok(None);
     }
     let request = client
-        .get(base.join(&super::go_action_key(action))?)
+        .get(base.join(&remote::go_action_key(action))?)
         .header(REQUEST_PURPOSE_HEADER, REQUEST_PURPOSE_PREFETCH)
         .header(REQUEST_PREFETCH_CONCURRENCY_HEADER, concurrency)
         .header(REQUEST_SESSION_HEADER, manifest_key);
-    let Some(response) = super::send_get_request(request, "prefetch GET").await? else {
+    let Some(response) = remote::send_get_request(request, "prefetch GET").await? else {
         return Ok(None);
     };
-    let temporary = super::temporary_path(directory);
+    let temporary = store::temporary_path(directory);
     if let Err(error) = spool_verified(response, &temporary, entry).await {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error);
     }
-    super::publish_temporary(&temporary, &path).await?;
+    store::publish_temporary(&temporary, &path).await?;
     Ok(Some(entry.size))
 }
 
@@ -456,7 +459,7 @@ pub(super) async fn finalize(
     let update = async {
         let stored = fetch_manifest(client, base, manifest_key).await?;
         let merged = merge_manifest(stored, &used, unix_now());
-        super::send_put(client, base, manifest_key, serde_json::to_vec(&merged)?).await
+        remote::send_put(client, base, manifest_key, serde_json::to_vec(&merged)?).await
     };
     match tokio::time::timeout(FINALIZE_TIMEOUT, update).await {
         Ok(Ok(())) => {}

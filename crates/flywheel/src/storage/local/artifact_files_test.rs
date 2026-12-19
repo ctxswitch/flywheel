@@ -420,3 +420,48 @@ fn dropping_a_temporary_reservation_without_a_runtime_commits_capacity() {
     assert_eq!(accounting.reserved.load(Ordering::SeqCst), 0);
     assert_eq!(accounting.committed.load(Ordering::SeqCst), 4);
 }
+
+#[tokio::test]
+async fn open_body_returns_none_when_missing_and_reads_published_bytes() {
+    use tokio::io::AsyncReadExt;
+
+    let directory = TempDir::new().unwrap();
+    let files = ArtifactFiles::open(directory.path(), 16).await.unwrap();
+    let accounting = Arc::new(Accounting::new(64));
+    let payload = b"artifact body bytes";
+    let id = artifact(payload);
+
+    assert!(files.open_body(id).await.unwrap().is_none());
+
+    let StageOutcome::Ready(staged) = files
+        .stage(
+            body([Ok(payload.as_slice())]),
+            64,
+            Some(payload.len() as u64),
+            accounting,
+            Durability::BestEffort,
+            StoredEncoding::Identity,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("staging should fit");
+    };
+    let FilePublication::Created(reservation) = files
+        .publish(id, staged, Durability::BestEffort)
+        .await
+        .unwrap()
+    else {
+        panic!("expected fresh publication");
+    };
+    reservation.commit(payload.len() as u64);
+
+    let mut file = files
+        .open_body(id)
+        .await
+        .unwrap()
+        .expect("published body should open");
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).await.unwrap();
+    assert_eq!(read, payload);
+}

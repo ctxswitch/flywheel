@@ -56,12 +56,37 @@ where
     )
 }
 
-/// Waits for `SIGINT`, logs the shutdown request under `component`, and cancels the
-/// shared token so background tasks wind down alongside the HTTP server.
+/// Waits for `SIGINT` or (on Unix) `SIGTERM`, logs the shutdown request under
+/// `component`, and cancels the shared token so background tasks wind down alongside
+/// the HTTP server.
 pub async fn shutdown_signal(component: &'static str, cancellation: CancellationToken) {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::error!(%error, "shutdown signal failed");
-    }
-    tracing::info!(component, "shutdown requested");
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "SIGINT handler failed");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "SIGTERM handler failed");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    let signal = tokio::select! {
+        () = ctrl_c => "SIGINT",
+        () = terminate => "SIGTERM",
+    };
+    tracing::info!(component, signal, "shutdown requested");
     cancellation.cancel();
 }

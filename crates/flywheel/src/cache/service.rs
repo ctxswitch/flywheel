@@ -5,6 +5,7 @@ use crate::{
     cache::space::SpaceLedger,
     cache::stripes::Stripes,
     clock::Clock,
+    reference::ReferenceKey,
     storage::{
         local::{ArtifactFiles, FilePublication, LocalError, StageOutcome, StagedArtifact},
         metadata::{Durability, Evicted, MetadataError, ReferenceRecord, RocksMetadata},
@@ -16,13 +17,13 @@ use futures_util::Stream;
 use std::sync::Arc;
 
 pub struct CacheService {
-    metadata: RocksMetadata,
-    files: ArtifactFiles,
+    pub(super) metadata: RocksMetadata,
+    pub(super) files: ArtifactFiles,
     max_upload_bytes: u64,
     expiry_seconds: u64,
-    space: Arc<SpaceLedger>,
+    pub(super) space: Arc<SpaceLedger>,
     recent_use: RecentUse,
-    stripes: Stripes,
+    pub(super) stripes: Stripes,
     reclaim_candidate_limit: usize,
     reclaim_byte_limit: u64,
     orphan_scan_limit: usize,
@@ -50,9 +51,25 @@ pub struct LocatedArtifact {
     pub metadata: ArtifactMetadata,
 }
 
+pub struct ReferenceBinding {
+    pub key: ReferenceKey,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl ReferenceBinding {
+    pub fn new(key: ReferenceKey) -> Self {
+        Self {
+            key,
+            etag: None,
+            last_modified: None,
+        }
+    }
+}
+
 pub enum PublicationTarget {
     ById(ArtifactId),
-    ContentAddressed { reference: Option<String> },
+    ContentAddressed { reference: Option<ReferenceBinding> },
 }
 
 pub struct PublishRequest<S> {
@@ -86,7 +103,7 @@ pub enum Admission<S> {
 /// The metadata a staged body commits alongside its final rename.
 struct Commit {
     content_type: Option<String>,
-    reference: Option<(String, ReferenceRecord)>,
+    reference: Option<(ReferenceKey, ReferenceRecord)>,
     durability: Durability,
 }
 
@@ -159,14 +176,14 @@ impl CacheService {
             PublicationTarget::ById(artifact) => (artifact, None),
             PublicationTarget::ContentAddressed { reference } => {
                 let artifact = ArtifactId::from_digest(staged.digest);
-                let reference = reference.map(|reference| {
+                let reference = reference.map(|binding| {
                     (
-                        reference,
+                        binding.key,
                         ReferenceRecord {
                             artifact,
                             updated_at: self.clock.now(),
-                            etag: None,
-                            last_modified: None,
+                            etag: binding.etag,
+                            last_modified: binding.last_modified,
                         },
                     )
                 });
@@ -200,9 +217,18 @@ impl CacheService {
         Ok(None)
     }
 
+    /// Opens a published artifact body without recording cache hit/miss metrics or
+    /// recency. Used when streaming a body that was just published on a proxy miss.
+    pub(crate) async fn open_artifact(
+        &self,
+        artifact: ArtifactId,
+    ) -> Result<Option<LocatedArtifact>, CacheError> {
+        self.locate_local(artifact).await
+    }
+
     pub async fn bind_reference(
         &self,
-        reference: String,
+        reference: ReferenceKey,
         artifact: ArtifactId,
     ) -> Result<(), CacheError> {
         self.bind_reference_with_validators(reference, artifact, None, None, Durability::Durable)
@@ -211,7 +237,7 @@ impl CacheService {
 
     pub(crate) async fn bind_reference_with_validators(
         &self,
-        reference: String,
+        reference: ReferenceKey,
         artifact: ArtifactId,
         etag: Option<String>,
         last_modified: Option<String>,
@@ -234,12 +260,12 @@ impl CacheService {
 
     pub async fn resolve_reference(
         &self,
-        reference: &str,
+        reference: &ReferenceKey,
     ) -> Result<Option<ReferenceRecord>, CacheError> {
         Ok(self.metadata.reference(reference).await?)
     }
 
-    pub async fn delete_reference(&self, reference: &str) -> Result<(), CacheError> {
+    pub async fn delete_reference(&self, reference: &ReferenceKey) -> Result<(), CacheError> {
         self.metadata.delete_reference(reference).await?;
         Ok(())
     }
@@ -361,23 +387,30 @@ impl CacheService {
         };
         // Open the published file directly rather than stat-ing first: a cache hit is
         // the hottest path, and the open both proves existence and yields the handle the
-        // response streams, so we spend one filesystem syscall instead of two. A missing
-        // file self-heals the stale metadata row exactly as the previous `exists` check did.
-        let path = self.files.path(artifact);
-        let file = match tokio::fs::File::open(&path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _stripe = self.stripes.artifact(artifact).await;
-                self.metadata.remove_artifact(artifact).await?;
-                return Ok(None);
-            }
-            Err(error) => return Err(LocalError::Io(error).into()),
-        };
-        Ok(Some(LocatedArtifact {
-            artifact,
-            file,
-            metadata,
-        }))
+        // response streams, so we spend one filesystem syscall instead of two.
+        if let Some(file) = self.files.open_body(artifact).await? {
+            return Ok(Some(LocatedArtifact {
+                artifact,
+                file,
+                metadata,
+            }));
+        }
+        // Serialize under the transition stripe and re-check before deleting metadata so
+        // a concurrent republish cannot have its freshly committed metadata wiped.
+        let _stripe = self.stripes.artifact(artifact).await;
+        if let Some(file) = self.files.open_body(artifact).await? {
+            return Ok(self
+                .metadata
+                .artifact(artifact)
+                .await?
+                .map(|metadata| LocatedArtifact {
+                    artifact,
+                    file,
+                    metadata,
+                }));
+        }
+        self.metadata.remove_artifact(artifact).await?;
+        Ok(None)
     }
 
     async fn commit_staged(

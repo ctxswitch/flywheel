@@ -1238,3 +1238,130 @@ async fn adding_allowed_origin_invalidates_cached_rewritten_metadata() {
     index_server.abort();
     cdn_server.abort();
 }
+
+#[tokio::test]
+async fn passthrough_stream_holds_proxy_and_foreground_permits_until_drained() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream = Router::new()
+        .route(
+            "/go/example.com/slow/@v/v1.0.0.zip",
+            get({
+                let release = Arc::clone(&release);
+                move || {
+                    let release = Arc::clone(&release);
+                    async move {
+                        let stream =
+                            futures_util::stream::unfold(Some(release), |state| async move {
+                                let release = state?;
+                                release.notified().await;
+                                Some((
+                                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(
+                                        b"streamed-body",
+                                    )),
+                                    None,
+                                ))
+                            });
+                        Body::from_stream(stream)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/go/example.com/other/@v/v1.0.0.zip",
+            get(|| async { "other-body" }),
+        );
+    let (base, server) = serve(upstream).await;
+
+    // proxy_concurrency=1 and foreground_concurrency=2 isolates the proxy permit check;
+    // FullDisk forces UpstreamStream passthrough.
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    config.proxy_concurrency = 1;
+    config.foreground_concurrency = 2;
+    let app = Flywheel::open_with_space(
+        config,
+        Arc::new(flywheel::clock::SystemClock),
+        Arc::new(FullDisk),
+    )
+    .await
+    .unwrap()
+    .router();
+
+    let first = call(app.clone(), "/proxy/go/example.com/slow/@v/v1.0.0.zip").await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // While `first`'s passthrough stream is open, a second proxy fetch must shed with 429
+    // because the upstream concurrency permit is still held by the stream.
+    let blocked = call(app.clone(), "/proxy/go/example.com/other/@v/v1.0.0.zip").await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Once the stream finishes, the permit releases and the next request succeeds.
+    release.notify_one();
+    assert_eq!(
+        to_bytes(first.into_body(), usize::MAX).await.unwrap(),
+        "streamed-body"
+    );
+    let after = call(app, "/proxy/go/example.com/other/@v/v1.0.0.zip").await;
+    assert_eq!(after.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(after.into_body(), usize::MAX).await.unwrap(),
+        "other-body"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_package_fetch_does_not_count_as_cache_hit() {
+    let upstream = Router::new().route(
+        "/go/example.com/metric/@v/v1.0.0.zip",
+        get(|| async { "zip-payload" }),
+    );
+    let (base, server) = serve(upstream).await;
+
+    let directory = TempDir::new().unwrap();
+    let mut config = Config::new(directory.path());
+    config.go_upstream = format!("{base}/go/");
+    let app = Flywheel::open(config).await.unwrap().router();
+
+    let cold = call(app.clone(), "/proxy/go/example.com/metric/@v/v1.0.0.zip").await;
+    assert_eq!(cold.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(cold.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+
+    let metrics_after_cold = String::from_utf8(
+        to_bytes(call(app.clone(), "/metrics").await.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_after_cold.contains("flywheel_artifact_hits_total 0\n"),
+        "cold fetch should not count as a hit:\n{metrics_after_cold}"
+    );
+
+    let warm = call(app.clone(), "/proxy/go/example.com/metric/@v/v1.0.0.zip").await;
+    assert_eq!(warm.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(warm.into_body(), usize::MAX).await.unwrap(),
+        "zip-payload"
+    );
+
+    let metrics_after_warm = String::from_utf8(
+        to_bytes(call(app, "/metrics").await.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_after_warm.contains("flywheel_artifact_hits_total 1\n"),
+        "warm fetch should count as one hit:\n{metrics_after_warm}"
+    );
+
+    server.abort();
+}

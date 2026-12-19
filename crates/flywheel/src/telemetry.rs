@@ -309,12 +309,40 @@ impl Metrics {
     }
 }
 
+/// Classification of a prefetch response at header receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrefetchOutcome {
+    Hit,
+    Miss,
+    Unavailable,
+}
+
+impl PrefetchOutcome {
+    pub(crate) fn from_status(status: StatusCode) -> Self {
+        if status.is_success() {
+            Self::Hit
+        } else if status == StatusCode::NOT_FOUND {
+            Self::Miss
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// How a prefetch body is counted. The shard and the routing agent keep separate
 /// registries, so an observation records against whichever handle started it.
 pub(crate) trait PrefetchRecorder {
     /// Counts a started prefetch and returns the resulting in-flight count.
     fn prefetch_started(&self) -> i64;
-    fn prefetch_response(&self, status: u16);
+    fn prefetch_outcome(&self, outcome: PrefetchOutcome);
     fn prefetch_finished(&self, duration: Duration, bytes: u64, completed: bool);
 }
 
@@ -325,15 +353,10 @@ impl PrefetchRecorder for Metrics {
         self.prefetch_in_flight.get()
     }
 
-    fn prefetch_response(&self, status: u16) {
-        let outcome = if (200..300).contains(&status) {
-            "hit"
-        } else if status == 404 {
-            "miss"
-        } else {
-            "unavailable"
-        };
-        self.prefetch_responses.with_label_values(&[outcome]).inc();
+    fn prefetch_outcome(&self, outcome: PrefetchOutcome) {
+        self.prefetch_responses
+            .with_label_values(&[outcome.as_str()])
+            .inc();
     }
 
     fn prefetch_finished(&self, duration: Duration, bytes: u64, completed: bool) {
@@ -414,9 +437,9 @@ impl<R: PrefetchRecorder> PrefetchObservation<R> {
         }
     }
 
-    fn set_status(&mut self, status: u16) {
+    fn record_response(&mut self, status: u16, outcome: PrefetchOutcome) {
         self.status = status;
-        self.recorder.prefetch_response(status);
+        self.recorder.prefetch_outcome(outcome);
     }
 
     fn add_bytes(&mut self, bytes: usize) {
@@ -454,11 +477,12 @@ impl<R: PrefetchRecorder> Drop for PrefetchObservation<R> {
 pub(crate) fn observe_prefetch_body<R>(
     response: Response,
     mut observation: PrefetchObservation<R>,
+    outcome: PrefetchOutcome,
 ) -> Response
 where
     R: PrefetchRecorder + Send + Sync + 'static,
 {
-    observation.set_status(response.status().as_u16());
+    observation.record_response(response.status().as_u16(), outcome);
     let (parts, body) = response.into_parts();
     let stream = Box::pin(body.into_data_stream());
     let observed = futures_util::stream::unfold(

@@ -20,7 +20,9 @@ mod ring_test;
 
 use crate::{
     clock::Clock,
-    telemetry::{PrefetchObservation, metrics_response, observe_prefetch_body, request_id},
+    telemetry::{
+        PrefetchObservation, PrefetchOutcome, metrics_response, observe_prefetch_body, request_id,
+    },
     transport::{
         routes::{RouteClass, classify_route},
         shutdown_signal, with_http_tracing,
@@ -243,34 +245,36 @@ async fn forward(State(state): State<Arc<AgentState>>, request: Request) -> Resp
     // affects routing, admission, or the response.
     let observation =
         PrefetchObservation::from_headers(request.headers(), Arc::clone(&state.metrics), None);
-    let prefetch = observation.is_some();
     let started = Instant::now();
-    let response = forward_request(&state, request, prefetch).await;
+    let (response, outcome) = forward_request(&state, request).await;
     state
         .metrics
         .forward_duration
         .observe(started.elapsed().as_secs_f64());
     match observation {
-        Some(observation) => observe_prefetch_body(response, observation),
+        Some(observation) => observe_prefetch_body(response, observation, outcome),
         None => response,
     }
 }
 
-async fn forward_request(state: &Arc<AgentState>, request: Request, prefetch: bool) -> Response {
+async fn forward_request(state: &Arc<AgentState>, request: Request) -> (Response, PrefetchOutcome) {
     let routed = classify(request.method(), request.uri().path());
     let span = tracing::Span::current();
     span.record("operation", routed.kind.as_str());
     span.record("key", routed.id.as_str());
     span.record("class", routed.class.as_str());
     let Some(position) = ring::key_position(&routed.kind, &routed.id) else {
-        return StatusCode::URI_TOO_LONG.into_response();
+        return (
+            StatusCode::URI_TOO_LONG.into_response(),
+            PrefetchOutcome::Unavailable,
+        );
     };
     let ring = state.ring.ring();
     let Some(owner) = ring.owner(position) else {
-        if prefetch {
-            state.metrics.record_prefetch_unavailable();
-        }
-        return degrade(state, routed.class, true);
+        return (
+            degrade(state, routed.class, true),
+            PrefetchOutcome::Unavailable,
+        );
     };
     let path_and_query = request
         .uri()
@@ -296,18 +300,16 @@ async fn forward_request(state: &Arc<AgentState>, request: Request, prefetch: bo
             // reachable. Status and later body consumption do not affect ejection.
             state.ring.record_success(&owner.id);
             state.metrics.forwarded.inc();
-            if prefetch {
-                state.metrics.record_prefetch_status(response.status());
-            }
-            proxied_response(response)
+            let outcome = PrefetchOutcome::from_status(response.status());
+            (proxied_response(response), outcome)
         }
         Err(error) => {
             tracing::warn!(%error, owner = owner.id, "forwarded request failed");
             record_send_failure(state, owner, &error);
-            if prefetch {
-                state.metrics.record_prefetch_unavailable();
-            }
-            degrade(state, routed.class, false)
+            (
+                degrade(state, routed.class, false),
+                PrefetchOutcome::Unavailable,
+            )
         }
     }
 }
