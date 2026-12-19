@@ -135,6 +135,13 @@ pub struct RingState {
     retry_timeout_seconds: u64,
 }
 
+/// Summary of a membership snapshot applied to [`RingState`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotUpdate {
+    pub changed: bool,
+    pub members: usize,
+}
+
 impl RingState {
     pub fn new(clock: Arc<dyn Clock>, failure_limit: u32, retry_timeout_seconds: u64) -> Self {
         Self {
@@ -209,9 +216,11 @@ impl RingState {
     /// Replaces the discovered membership with a successful snapshot, preserving
     /// failure counts and retry deadlines for member IDs that remain discovered.
     /// An address change alone moves no ring positions (the ID is the identity).
-    pub fn apply_snapshot(&self, discovered: Vec<RingMember>) {
+    pub fn apply_snapshot(&self, discovered: Vec<RingMember>) -> SnapshotUpdate {
         let now = self.clock.now();
         let mut inner = self.inner.write().expect("ring state lock");
+        let first_refresh = inner.last_refresh.is_none();
+        let previous_fingerprint = inner.ring.fingerprint().to_owned();
         let mut members = Vec::with_capacity(discovered.len());
         for member in discovered {
             let previous = member_mut(&mut inner.members, &member.id);
@@ -227,6 +236,10 @@ impl RingState {
         inner.last_refresh = Some(now);
         inner.last_error = None;
         rebuild(&mut inner, now);
+        SnapshotUpdate {
+            changed: first_refresh || previous_fingerprint != inner.ring.fingerprint(),
+            members: inner.members.len(),
+        }
     }
 
     /// Records a discovery failure without touching the last good membership.
@@ -331,7 +344,6 @@ pub async fn refresh_once(
     resolver: &dyn Resolver,
     srv_name: &str,
 ) -> anyhow::Result<Duration> {
-    let previous = state.status();
     let snapshot = resolver.srv(srv_name).await?;
     let known: std::collections::HashMap<String, SocketAddr> =
         state.known_addresses().into_iter().collect();
@@ -361,19 +373,18 @@ pub async fn refresh_once(
             }
         }
     }
-    state.apply_snapshot(members);
-    let current = state.status();
-    if previous.last_refresh.is_none() || previous.fingerprint != current.fingerprint {
+    let update = state.apply_snapshot(members);
+    if update.changed {
         tracing::info!(
             srv = srv_name,
-            members = current.members.len(),
+            members = update.members,
             ttl_seconds = snapshot.ttl.as_secs(),
             "routing ring updated"
         );
     } else {
         tracing::debug!(
             srv = srv_name,
-            members = current.members.len(),
+            members = update.members,
             ttl_seconds = snapshot.ttl.as_secs(),
             "routing ring refreshed"
         );

@@ -67,6 +67,29 @@ pub struct AgentOptions {
     pub deadline: Duration,
 }
 
+impl AgentOptions {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.srv.trim().is_empty(),
+            "agent SRV name must not be empty"
+        );
+        anyhow::ensure!(
+            !self.refresh_max.is_zero(),
+            "agent refresh_max must be positive"
+        );
+        anyhow::ensure!(
+            self.failure_limit > 0,
+            "agent failure_limit must be positive"
+        );
+        anyhow::ensure!(
+            !self.connect_timeout.is_zero(),
+            "agent connect_timeout must be positive"
+        );
+        anyhow::ensure!(!self.deadline.is_zero(), "agent deadline must be positive");
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Agent {
     state: Arc<AgentState>,
@@ -86,6 +109,7 @@ impl Agent {
         resolver: Arc<dyn Resolver>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
+        options.validate()?;
         // The client must behave as a transparent hop: no redirect following and no
         // transparent decompression, so stored zstd bodies pass through untouched.
         // Timeouts bound progress, never total transfer time: connect_timeout
@@ -152,17 +176,17 @@ impl Agent {
 /// Entry point for the `flywheel agent` subcommand.
 pub async fn run(arguments: crate::cli::AgentArgs) -> anyhow::Result<()> {
     let startup = Instant::now();
-    let options = AgentOptions {
-        srv: arguments.srv.clone(),
-        refresh_max: Duration::from_secs(arguments.refresh_max.max(1)),
-        failure_limit: arguments.failure_limit,
-        retry_timeout: Duration::from_secs(arguments.retry_timeout),
-        connect_timeout: Duration::from_secs(arguments.connect_timeout.max(1)),
-        deadline: Duration::from_secs(arguments.deadline.max(1)),
-    };
+    let listen = arguments.listen;
+    let options = arguments.options();
+    options.validate()?;
+    let srv = options.srv.clone();
+    let failure_limit = options.failure_limit;
+    let retry_timeout_seconds = options.retry_timeout.as_secs();
+    let connect_timeout_seconds = options.connect_timeout.as_secs();
+    let read_timeout_seconds = options.deadline.as_secs();
     let resolver = Arc::new(discovery::DnsResolver::from_system()?);
     let agent = Agent::new(options, resolver, Arc::new(crate::clock::SystemClock))?;
-    let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
     let cancellation = CancellationToken::new();
     let discovery_task = tokio::spawn({
         let agent = agent.clone();
@@ -172,12 +196,12 @@ pub async fn run(arguments: crate::cli::AgentArgs) -> anyhow::Result<()> {
     tracing::info!(
         component = "agent",
         version = env!("CARGO_PKG_VERSION"),
-        listen = %arguments.listen,
-        srv = arguments.srv,
-        failure_limit = arguments.failure_limit,
-        retry_timeout_seconds = arguments.retry_timeout,
-        connect_timeout_seconds = arguments.connect_timeout,
-        read_timeout_seconds = arguments.deadline,
+        %listen,
+        srv,
+        failure_limit,
+        retry_timeout_seconds,
+        connect_timeout_seconds,
+        read_timeout_seconds,
         startup_ms = startup.elapsed().as_millis() as u64,
         "Flywheel agent is ready"
     );
