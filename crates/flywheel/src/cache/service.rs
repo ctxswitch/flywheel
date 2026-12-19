@@ -477,8 +477,12 @@ pub enum CacheError {
     OutOfSpace,
     #[error("artifact body does not match its sha256 digest")]
     DigestMismatch,
-    #[error(transparent)]
-    Local(LocalError),
+    #[error("local artifact I/O failed: {0}")]
+    Io(std::io::Error),
+    #[error("request body failed: {0}")]
+    Stream(String),
+    #[error("blocking local I/O task failed: {0}")]
+    Task(tokio::task::JoinError),
     #[error(transparent)]
     Metadata(#[from] MetadataError),
     #[error("free-space observation is unavailable")]
@@ -491,7 +495,9 @@ impl From<LocalError> for CacheError {
             LocalError::TooLarge => Self::TooLarge,
             LocalError::OutOfSpace => Self::OutOfSpace,
             LocalError::DigestMismatch => Self::DigestMismatch,
-            other => Self::Local(other),
+            LocalError::Io(error) => Self::Io(error),
+            LocalError::Stream(error) => Self::Stream(error),
+            LocalError::Task(error) => Self::Task(error),
         }
     }
 }
