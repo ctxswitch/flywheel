@@ -81,12 +81,19 @@ Individual targets are available while iterating:
 | `make fmt` | Format Rust sources |
 | `make fmt-check` | Check formatting without changing files |
 | `make lint` | Run Clippy with warnings denied |
-| `make test` | Run the test suite |
+| `make test` | Run the test suite (including in-tree property fuzz tests) |
+| `make bench` | Run Criterion benchmarks (`flywheel-router` and `flywheel`) |
+| `make bench-baseline` | Run benchmarks and refresh `bench/baseline/` |
+| `make bench-compare` | Run benchmarks and compare against `bench/baseline/latest.json` |
+| `make stress` | Run high-concurrency stress tests (cache, pressure, proxy herd, router churn) |
+| `make fuzz-list` | List `cargo-fuzz` targets under `fuzz/` (requires nightly + `cargo-fuzz`) |
 | `make check` | Type-check all targets |
 | `make release` | Produce an optimized binary |
 
 Integration tests bind loopback ports and use temporary directories. They do not require a
-running Flywheel process or public network access.
+running Flywheel process or public network access. See [bench/README.md](bench/README.md) for the
+benchmarking strategy and baseline snapshots, and [fuzz/README.md](fuzz/README.md) for running the
+`libFuzzer` targets.
 
 ## Container image and Helm chart
 

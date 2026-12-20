@@ -1,5 +1,10 @@
 # Rust build artifacts
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+proptest-regressions/
+*.proptest-regressions
 
 # IDEs and editors
 /.idea/

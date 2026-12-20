@@ -20,7 +20,7 @@ endif
 
 .DEFAULT_GOAL := build
 
-.PHONY: build release install check fmt fmt-check lint test ci clean help
+.PHONY: build release install check fmt fmt-check lint test bench bench-baseline bench-compare stress fuzz-list ci clean help
 
 build: ## Build the development binaries.
 	$(CARGO) build --workspace
@@ -46,8 +46,25 @@ fmt-check: ## Verify Rust formatting without changing files.
 lint: ## Run Clippy and reject every warning.
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
-test: ## Run the hermetic test suite.
+test: ## Run the hermetic test suite (including property fuzz tests).
 	$(CARGO) test --workspace
+
+bench: ## Run Criterion benchmarks and the concurrency/latency harness.
+	$(CARGO) bench -p flywheel-router --bench ring
+	$(CARGO) bench -p flywheel --bench cache_and_proxy
+	$(CARGO) bench -p flywheel --bench latency_load -- --json "$(CURDIR)/target/latency_load.json"
+
+bench-baseline: bench ## Run benchmarks and refresh bench/baseline/.
+	python3 bench/capture.py --write
+
+bench-compare: bench ## Run benchmarks and compare against bench/baseline/latest.json.
+	python3 bench/capture.py --compare bench/baseline/latest.json
+
+stress: ## Run the ignored high-concurrency stress test suite.
+	$(CARGO) test --workspace --test stress -- --ignored --nocapture
+
+fuzz-list: ## List cargo-fuzz targets (run with: cargo +nightly fuzz run <target>).
+	$(CARGO) +nightly fuzz list
 
 ci: fmt-check lint test ## Run every CI quality gate.
 
