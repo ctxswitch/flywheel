@@ -48,6 +48,10 @@ tower.workspace = true
 name = "cache_and_proxy"
 harness = false
 
+[[bench]]
+name = "latency_load"
+harness = false
+
 # Integration tests in tests/integration/
 [[test]]
 name = "integration_build_cache"

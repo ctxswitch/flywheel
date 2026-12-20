@@ -1,10 +1,18 @@
 use axum::{
+    Router,
     body::{Body, to_bytes},
+    extract::Path,
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
+    response::IntoResponse,
+    routing::get,
 };
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+};
 use flywheel::{
     Flywheel,
+    cache::FreeSpace,
+    clock::Clock,
     config::Config,
     testing::{
         RecentUseFilter, SpaceLedgerHarness, accepts_zstd, negotiate_npm, negotiate_python,
@@ -12,8 +20,16 @@ use flywheel::{
     },
 };
 use sha2::{Digest as _, Sha256};
-use std::hint::black_box;
+use std::{
+    hint::black_box,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tower::ServiceExt as _;
 
 fn sample_python_html(entries: usize) -> Vec<u8> {
@@ -273,6 +289,8 @@ fn bench_flywheel_http(c: &mut Criterion) {
     });
 
     let mut group = c.benchmark_group("flywheel_http");
+    group.sampling_mode(SamplingMode::Flat);
+    group.sample_size(50);
     group.throughput(Throughput::Bytes(payload.len() as u64));
 
     group.bench_function("get_identity_artifact_64k", |b| {
@@ -351,12 +369,330 @@ fn bench_flywheel_http(c: &mut Criterion) {
     group.finish();
 }
 
+fn make_unique_payload(seq: u64, base: &[u8]) -> Vec<u8> {
+    let mut buf = base.to_vec();
+    buf[..8].copy_from_slice(&seq.to_le_bytes());
+    buf
+}
+
+fn bench_flywheel_http_write(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let flywheel = runtime
+        .block_on(Flywheel::open(Config::new(dir.path())))
+        .unwrap();
+    let app = flywheel.router();
+
+    let base_payload: Vec<u8> = (0..65_536).map(|i| ((i / 16) ^ (i % 7)) as u8).collect();
+    let dedup_digest = hex::encode(Sha256::digest(&base_payload));
+    let dedup_path = format!("/artifacts/sha256/{dedup_digest}");
+
+    // Seed once for the dedup-write benchmark.
+    runtime.block_on(async {
+        let put = app
+            .clone()
+            .oneshot(
+                Request::put(&dedup_path)
+                    .body(Body::from(base_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::CREATED);
+    });
+
+    let mut group = c.benchmark_group("flywheel_http_write");
+    group.sampling_mode(SamplingMode::Flat);
+    group.sample_size(30);
+    group.measurement_time(Duration::from_secs(3));
+    group.throughput(Throughput::Bytes(base_payload.len() as u64));
+
+    let raw_seq = AtomicU64::new(1);
+    group.bench_function("put_identity_durable_64k", |b| {
+        b.to_async(&runtime).iter_batched(
+            || {
+                let seq = raw_seq.fetch_add(1, Ordering::Relaxed);
+                let body = make_unique_payload(seq, &base_payload);
+                let digest = hex::encode(Sha256::digest(&body));
+                (format!("/artifacts/sha256/{digest}"), body)
+            },
+            |(path, body)| {
+                let app = app.clone();
+                async move {
+                    let response = app
+                        .oneshot(Request::put(&path).body(Body::from(body)).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::CREATED);
+                    black_box(response.status())
+                }
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    group.bench_function("put_identity_dedup_64k", |b| {
+        b.to_async(&runtime).iter_batched(
+            || base_payload.clone(),
+            |body| {
+                let app = app.clone();
+                let path = dedup_path.clone();
+                async move {
+                    let response = app
+                        .oneshot(Request::put(&path).body(Body::from(body)).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                    black_box(response.status())
+                }
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    let cache_seq = AtomicU64::new(1);
+    group.bench_function("put_build_cache_zstd_64k", |b| {
+        b.to_async(&runtime).iter_batched(
+            || {
+                let seq = cache_seq.fetch_add(1, Ordering::Relaxed);
+                let body = make_unique_payload(seq, &base_payload);
+                (format!("/build-cache/http/write-zstd-{seq}"), body)
+            },
+            |(path, body)| {
+                let app = app.clone();
+                async move {
+                    let response = app
+                        .oneshot(Request::put(&path).body(Body::from(body)).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    black_box(response.status())
+                }
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    group.finish();
+}
+
+struct BenchClock(AtomicU64);
+
+impl BenchClock {
+    fn new(start: u64) -> Self {
+        Self(AtomicU64::new(start))
+    }
+
+    fn advance(&self, delta: u64) {
+        self.0.fetch_add(delta, Ordering::SeqCst);
+    }
+}
+
+impl Clock for BenchClock {
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct PlentySpace;
+
+impl FreeSpace for PlentySpace {
+    fn free_bytes(&self) -> Option<u64> {
+        Some(1 << 40)
+    }
+}
+
+fn bench_flywheel_proxy_write(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let base_zip: Arc<Vec<u8>> =
+        Arc::new((0..65_536).map(|i| ((i / 16) ^ (i % 7)) as u8).collect());
+    let base_html_tail: Arc<String> = Arc::new(
+        String::from_utf8(sample_python_html(100))
+            .unwrap()
+            .trim_start_matches("<!DOCTYPE html><html><body>")
+            .to_owned(),
+    );
+
+    let (upstream_addr, upstream_task) = runtime.block_on(async {
+        let zip_template = Arc::clone(&base_zip);
+        let html_tail = Arc::clone(&base_html_tail);
+        let upstream = Router::new()
+            .route(
+                "/go/example.com/bench/@v/{ver}",
+                get(move |Path(ver): Path<String>| {
+                    let zip_template = Arc::clone(&zip_template);
+                    async move {
+                        let mut body = (*zip_template).clone();
+                        let tag = ver.as_bytes();
+                        let copy_len = tag.len().min(64);
+                        body[..copy_len].copy_from_slice(&tag[..copy_len]);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/zip")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/pypi/simple/{pkg}/",
+                get(move |Path(pkg): Path<String>, headers: HeaderMap| {
+                    let html_tail = Arc::clone(&html_tail);
+                    async move {
+                        if headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("\"bench-v1\"")
+                        {
+                            return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"bench-v1\"")])
+                                .into_response();
+                        }
+                        let body = format!("<!DOCTYPE html><html><body><!-- {pkg} -->{html_tail}");
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                                (header::ETAG, "\"bench-v1\""),
+                            ],
+                            body,
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+        (addr, task)
+    });
+
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(BenchClock::new(10_000));
+    let mut config = Config::new(dir.path());
+    config.proxy.upstreams.go = format!("http://{upstream_addr}/go/");
+    config.proxy.upstreams.python = format!("http://{upstream_addr}/pypi/simple/");
+    config.proxy.public_url = Some("http://flywheel.bench".to_owned());
+    config.proxy.revalidation_seconds = 10;
+
+    let flywheel = runtime
+        .block_on(Flywheel::open_with_space(
+            config,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(PlentySpace),
+        ))
+        .unwrap();
+    let app = flywheel.router();
+
+    // Prime one Python project page for the conditional 304 revalidation benchmark.
+    runtime.block_on(async {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/proxy/python/simple/reval-pkg/")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    });
+
+    let mut group = c.benchmark_group("flywheel_proxy_write");
+    group.sampling_mode(SamplingMode::Flat);
+    group.sample_size(30);
+    group.measurement_time(Duration::from_secs(3));
+
+    let go_seq = AtomicU64::new(1);
+    group.throughput(Throughput::Bytes(base_zip.len() as u64));
+    group.bench_function("go_zip_miss_ingest_64k", |b| {
+        b.to_async(&runtime).iter(|| {
+            let seq = go_seq.fetch_add(1, Ordering::Relaxed);
+            let app = app.clone();
+            let path = format!("/proxy/go/example.com/bench/@v/v1.0.{seq}.zip");
+            async move {
+                let response = app
+                    .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                black_box(bytes)
+            }
+        })
+    });
+
+    let py_seq = AtomicU64::new(1);
+    group.throughput(Throughput::Bytes(base_html_tail.len() as u64));
+    group.bench_function("python_html_miss_rewrite_store_100", |b| {
+        b.to_async(&runtime).iter(|| {
+            let seq = py_seq.fetch_add(1, Ordering::Relaxed);
+            let app = app.clone();
+            let path = format!("/proxy/python/simple/pkg-{seq}/");
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::get(&path)
+                            .header(header::ACCEPT, "text/html")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                black_box(bytes)
+            }
+        })
+    });
+
+    group.bench_function("python_html_revalidate_304", |b| {
+        b.to_async(&runtime).iter(|| {
+            // Advance clock past revalidation_seconds so every iteration triggers
+            // a real conditional upstream If-None-Match -> 304 -> rebind -> serve.
+            clock.advance(20);
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::get("/proxy/python/simple/reval-pkg/")
+                            .header(header::ACCEPT, "text/html")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                black_box(bytes)
+            }
+        })
+    });
+
+    group.finish();
+    upstream_task.abort();
+}
+
 criterion_group!(
     benches,
     bench_recent_use,
     bench_space_ledger,
     bench_http_negotiation,
     bench_proxy_rewriters,
-    bench_flywheel_http
+    bench_flywheel_http,
+    bench_flywheel_http_write,
+    bench_flywheel_proxy_write
 );
 criterion_main!(benches);
